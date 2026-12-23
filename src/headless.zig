@@ -5,6 +5,13 @@ const c = os.c;
 const session = @import("session.zig");
 const supervisor = @import("supervisor.zig");
 const Options = @import("cli.zig").Options;
+const stdout_poll: c.struct_pollfd = .{ .fd = 1, .events = 0, .revents = 0 };
+const stdout_errors = c.POLLERR | c.POLLHUP | c.POLLNVAL;
+
+fn stdoutGone() bool {
+    var fd = stdout_poll;
+    return c.poll(&fd, 1, 0) > 0 and fd.revents & stdout_errors != 0;
+}
 
 fn send(bytes: []const u8) !bool {
     var remaining = bytes;
@@ -19,19 +26,19 @@ fn send(bytes: []const u8) !bool {
                 var fd: c.struct_pollfd = .{ .fd = 1, .events = c.POLLOUT, .revents = 0 };
                 _ = c.poll(&fd, 1, 50);
             },
-            else => return error.PreviewWrite,
+            else => return error.StreamWrite,
         }
     }
     return !os.stopping();
 }
 
 pub fn run(o: Options) !void {
-    const preview = o.mode == .preview;
+    const streaming = o.streamsFrames();
+    const render = o.mode == .render;
     const size = o.size.?;
-    // Emit the header before starting any children, so an already-closed
-    // preview reader doesn't start an X server.
-    if (preview) {
-        try os.nonblock(1);
+    // An already-closed reader should not start an X server, even in raw mode.
+    if (streaming and (os.stopping() or stdoutGone())) return;
+    if (streaming and !o.raw_rgba) {
         var header: [80]u8 = undefined;
         if (!try send(try std.fmt.bufPrint(&header, "paperx-live/1 {d} {d} rgba8\n", .{ size.w, size.h }))) return;
     }
@@ -41,21 +48,30 @@ pub fn run(o: Options) !void {
     defer os.alloc.free(pixels);
     while (!os.stopping() and !try s.warm(o.fps)) {
         supervisor.collect();
-        if (preview) {
-            var fd: c.struct_pollfd = .{ .fd = 1, .events = 0, .revents = 0 };
-            if (c.poll(&fd, 1, 0) > 0 and fd.revents & (c.POLLERR | c.POLLHUP) != 0) return;
-        }
+        if (streaming and stdoutGone()) return;
         os.pause(3);
     }
+    var fds: std.ArrayList(c.struct_pollfd) = .empty;
+    defer fds.deinit(os.alloc);
     var count: u32 = 0;
+    var epoch = os.now();
     while (!os.stopping()) {
         supervisor.collect();
         const slot = s.first orelse (try s.tick(0, o.fps) orelse {
-            os.pause(3);
+            if (render) {
+                fds.clearRetainingCapacity();
+                try fds.append(os.alloc, stdout_poll);
+                try session.watch(&fds, os.signal_fd);
+                var deadline: ?i64 = null;
+                try s.poll(&fds, &deadline, false, true);
+                const timeout: c_int = @intCast(@max(0, deadline.? - os.now()));
+                _ = c.poll(fds.items.ptr, fds.items.len, timeout);
+                if (fds.items[0].revents & stdout_errors != 0) return;
+            } else os.pause(3);
             continue;
         });
         s.first = null;
-        if (preview) {
+        if (streaming) {
             session.rgba(pixels, s.memory.frame(slot));
             if (!try send(pixels)) return;
         } else if (session.nonblack(s.memory.frame(slot))) {
@@ -66,7 +82,7 @@ pub fn run(o: Options) !void {
         if (o.frames) |limit| {
             count += 1;
             if (count == limit) {
-                if (!preview and !os.stopping()) {
+                if (!streaming and !os.stopping()) {
                     var image: c.png_image = std.mem.zeroes(c.png_image);
                     image.version = c.PNG_IMAGE_VERSION;
                     image.width = size.w;
@@ -79,6 +95,15 @@ pub fn run(o: Options) !void {
                     }
                 }
                 return;
+            }
+            if (render) {
+                // Use a fixed clock rather than rounding every interval up.
+                // If capture or stdout backpressure costs a whole interval,
+                // reset the clock rather than trying to catch up in a burst.
+                const next = @divFloor(@as(i64, count) * 1000, o.fps);
+                const now = os.now();
+                if (epoch + next <= now) epoch = now - @divFloor((@as(i64, count) - 1) * 1000, o.fps);
+                s.due = epoch + next;
             }
         }
     }

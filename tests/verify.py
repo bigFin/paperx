@@ -277,6 +277,109 @@ def run(exe):
             print(f"preview teardown: {hack} {sig.name}, no surviving tracked descendants or zombies"
                   + (" after fixture adoption/reaping and private-directory removal" if sig == signal.SIGKILL else ""))
 
+        def export_cleanup(label):
+            cleanup(label)
+            # No compositor or other fixture children are running yet. Check
+            # even helpers we didn't see before they were orphaned.
+            try:
+                adopted = os.waitid(os.P_ALL, 0, os.WNOHANG | os.WEXITED | os.WNOWAIT)
+            except ChildProcessError:
+                return
+            raise AssertionError((label, "unreaped or live adopted child", adopted))
+
+        export = [exe, "--render-frames", "640x360", "--hack", "xmatrix"]
+        frame_bytes = 640 * 360 * 4
+        for label, flags, prefix, min_span in (
+            ("10 raw frames", ["--raw-rgba", "--fps", "30", "--frames", "10"], b"", .24),
+            ("1 second at 10 fps", ["--duration", "1", "--fps", "10"], b"paperx-live/1 640 360 rgba8\n", .80),
+        ):
+            with process(*export, *flags, env=clean, stdout=sp.PIPE, stderr=sp.PIPE) as p:
+                if prefix:
+                    assert read_exact(p.stdout, len(prefix)) == prefix
+                received = []
+                for i in range(10):
+                    rgba = read_exact(p.stdout, frame_bytes)
+                    received.append(time.monotonic())
+                    if i == 0:
+                        tracked = descendants(p)
+                        seen_pids.update(tracked)
+                        assert {entry.name for entry in tracked.values()} >= {"Xvfb", "xmatrix"}
+                        xvfb = next(pid for pid, entry in tracked.items() if entry.name == "Xvfb")
+                        shared = frame_inodes(p.pid)
+                        assert len(shared) == 1 and shared == frame_inodes(xvfb), "export did not use FD-backed MIT-SHM"
+                    assert rgba[3::4] == b"\xff" * (frame_bytes // 4), (label, i)
+                    assert Image.frombytes("RGBA", (640, 360), bytes(rgba)).convert("RGB").getbbox(), (label, i)
+                extra, stderr = p.communicate(timeout=5)
+                assert not extra and p.returncode == 0 and b"using GetImage" not in stderr, (label, len(extra), stderr)
+                span = received[-1] - received[0]
+                assert min_span <= span <= 3, (label, span)
+            export_cleanup(label)
+            print(f"render frames: {label}, {10 * frame_bytes} opaque nonblank bytes over {span:.2f}s, exit 0, no leaks")
+
+        for mode, hack in (("closed pipe", "xmatrix"), ("SIGPIPE", "xmatrix"), ("SIGTERM", "phosphor")):
+            with process(exe, "--render-frames", "640x360", "--hack", hack, "--raw-rgba", "--fps", "30",
+                         "--frames", "100000", env=clean, stdout=sp.PIPE) as p:
+                tracked = {}
+                for _ in range(30 if hack == "phosphor" else 1):
+                    read_exact(p.stdout, frame_bytes)
+                    tracked.update(descendants(p))
+                assert {entry.name for entry in tracked.values()} >= {"Xvfb", hack}
+                if hack == "phosphor":
+                    assert any(entry.parent in tracked and tracked[entry.parent].name == hack
+                               for entry in tracked.values()), "did not observe phosphor text helper"
+                seen_pids.update(tracked)
+                # Leave unread bytes in the pipe to exercise a blocked writer.
+                assert select.select([p.stdout], [], [], 3)[0], "next frame didn't begin"
+                if mode == "closed pipe":
+                    p.stdout.close()
+                else:
+                    p.send_signal(getattr(signal, mode))
+                assert p.wait(5) == 0, mode
+            export_cleanup(f"export {mode}")
+            print(f"render frames teardown: {hack} {mode}, exit 0, no live children, zombies or private directories")
+
+        read, write = os.pipe()
+        os.close(read)
+        try:
+            early = sp.run([*export, "--raw-rgba", "--frames", "1"], env=clean, stdout=write, timeout=3)
+            assert early.returncode == 0
+            assert os.get_blocking(write), "export changed the caller's stdout flags before startup"
+        finally:
+            os.close(write)
+        export_cleanup("export reader closed before startup")
+        print("render frames teardown: reader closed before startup, exit 0, no leaks")
+
+        no_stdout = sp.run([sys.executable, "-c", "import os, sys; os.close(1); os.execv(sys.argv[1], sys.argv[1:])",
+                            *export, "--raw-rgba", "--frames", "1"], env=clean, timeout=3)
+        assert no_stdout.returncode == 0
+        export_cleanup("export stdout fd closed before startup")
+        print("render frames teardown: stdout fd closed before startup, exit 0, no leaks")
+
+        for blocking in (True, False):
+            for mode in ("success", "closed pipe", "SIGTERM"):
+                read, write = os.pipe()
+                with os.fdopen(read, "rb") as reader:
+                    try:
+                        os.set_blocking(write, blocking)
+                        with process(*export, "--raw-rgba", "--frames", "1" if mode == "success" else "100000",
+                                     env=clean, stdout=write) as p:
+                            read_exact(reader, frame_bytes)
+                            if mode != "success":
+                                seen_pids.update(descendants(p))
+                                assert select.select([reader], [], [], 3)[0], "next frame didn't begin"
+                                if mode == "closed pipe":
+                                    reader.close()
+                                else:
+                                    p.terminate()
+                            assert p.wait(5) == 0, mode
+                        # Popen duplicated our write end onto stdout. Keep our
+                        # copy open to check the same open file description.
+                        assert os.get_blocking(write) == blocking, (mode, blocking)
+                    finally:
+                        os.close(write)
+                export_cleanup(f"export stdout flags: {mode}, blocking={blocking}")
+        print("render frames: preserved blocking and nonblocking stdout on success, closed pipe and SIGTERM")
+
         config = root / "sway.conf"
         config.write_text("output HEADLESS-1 mode 640x360 pos 0 0\n"
                           "output HEADLESS-2 mode 360x640 pos 640 0\n"

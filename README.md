@@ -1,8 +1,9 @@
 # paperx
 
 Run upstream XScreenSaver 6.15 hacks as Wayland wallpaper. `paperx` needs
-`wlr-layer-shell` and `wp_viewporter` for wallpaper, but not for PNG export or
-live preview. It targets Linux (including `close_range`, available since 5.9).
+`wlr-layer-shell` and `wp_viewporter` for wallpaper, but not for PNG export,
+live preview, or video frame export. It targets Linux (including `close_range`,
+available since 5.9).
 
 ```sh
 nix build . -L
@@ -11,6 +12,8 @@ nix build . -L
 ./result/bin/paperx --screensaver --dismiss-on-input --hack flurry
 ./result/bin/paperx --export-still-png still.png --hack bsod
 ./result/bin/paperx --preview-live --hack glmatrix --frames 6 > preview.rgba
+./result/bin/paperx --render-frames 1920x1080 --hack xmatrix --fps 30 --duration 10 --raw-rgba \
+  | ffmpeg -f rawvideo -pixel_format rgba -video_size 1920x1080 -framerate 30 -i - -pix_fmt yuv420p export.mp4
 ```
 
 `glmatrix` is the default hack. Wallpaper renders at up to 30 fps and 75% of
@@ -64,6 +67,16 @@ is given. The preview stream is a single ASCII header
 `paperx-live/1 <width> <height> rgba8\n` followed by packed, opaque RGBA8
 frames. Accept dimensions from 1 to 8192, fps from 1 to 60, and wallpaper
 render scale from 0.25 to 1.0.
+
+For video export, use `--render-frames WxH [--hack ID] [--fps 1..60] [--raw-rgba]`
+with exactly one of `--duration SECONDS` or `--frames N`. Export defaults to
+`glmatrix` at 30 fps, accepts dimensions from 1 to 8192, and waits for a
+nonblack first frame. Duration accepts whole or decimal seconds from 1 to 600
+and rounds up to a whole frame. Use `--frames` to request an exact count from
+1 to 100,000. Like preview, it writes the `paperx-live/1` header followed by
+packed, opaque RGBA8; `--raw-rgba` omits the header for tools such as `ffmpeg`.
+No Wayland connection is needed. Closing the reader or sending `SIGTERM`
+stops the export and cleans up its private Xvfb session.
 
 ## Verification
 

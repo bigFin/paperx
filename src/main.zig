@@ -7,7 +7,16 @@ fn run() !void {
     const args = try std.process.argsAlloc(os.alloc);
     defer std.process.argsFree(os.alloc, args);
     const opts = try cli.Options.parse(args[1..]);
-    try os.initSignals(opts.mode == .preview);
+    // Check stdout before creating an eventfd that could occupy a closed fd 1.
+    const stdout_flags = if (opts.streamsFrames()) os.nonblockSave(1) catch |err| {
+        if (os.c.__errno_location().* == os.c.EBADF) return;
+        return err;
+    } else null;
+    // Status flags belong to the open file description, which a caller may share.
+    defer if (stdout_flags) |flags| os.setStatusFlags(1, flags) catch {
+        std.log.warn("could not restore stdout status flags", .{});
+    };
+    try os.initSignals(opts.streamsFrames());
     const supervises = opts.mode != .list and opts.mode != .help;
     const supervisor = @import("supervisor.zig");
     if (supervises) try supervisor.init();
@@ -19,7 +28,7 @@ fn run() !void {
             for (@import("catalog.zig").all) |h| try os.all(1, try std.fmt.bufPrint(&line, "{s}\t{s}\t{s}\n", .{ h.id, h.label, h.description }));
         },
         .wallpaper => try @import("live.zig").run(opts),
-        .still, .preview => try @import("headless.zig").run(opts),
+        .still, .preview, .render => try @import("headless.zig").run(opts),
     }
 }
 

@@ -43,12 +43,12 @@ pub fn stopping() bool {
     return stopped.load(.monotonic) != 0;
 }
 
-pub fn initSignals(preview: bool) !void {
+pub fn initSignals(streaming: bool) !void {
     signal_fd = c.eventfd(0, c.EFD_CLOEXEC | c.EFD_NONBLOCK);
     if (signal_fd < 0) return error.SignalFd;
     posix.sigaction(posix.SIG.INT, &.{ .handler = .{ .handler = signalWake }, .mask = posix.sigemptyset(), .flags = 0 }, null);
     posix.sigaction(posix.SIG.TERM, &.{ .handler = .{ .handler = signalWake }, .mask = posix.sigemptyset(), .flags = 0 }, null);
-    posix.sigaction(posix.SIG.PIPE, &.{ .handler = .{ .handler = if (preview) signalWake else posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 }, null);
+    posix.sigaction(posix.SIG.PIPE, &.{ .handler = .{ .handler = if (streaming) signalWake else posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 }, null);
     posix.sigaction(posix.SIG.CHLD, &.{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 }, null);
     var mask = posix.sigemptyset();
     posix.sigprocmask(posix.SIG.SETMASK, &mask, null);
@@ -75,8 +75,20 @@ pub fn pause(ms: i32) void {
 }
 
 pub fn nonblock(fd: c_int) !void {
+    _ = try nonblockSave(fd);
+}
+
+pub fn nonblockSave(fd: c_int) !c_int {
     const flags = c.fcntl(fd, c.F_GETFL);
-    if (flags < 0 or c.fcntl(fd, c.F_SETFL, flags | c.O_NONBLOCK) < 0) return error.InvalidFd;
+    if (flags < 0) return error.InvalidFd;
+    if (flags & c.O_NONBLOCK == 0) try setStatusFlags(fd, flags | c.O_NONBLOCK);
+    return flags;
+}
+
+pub fn setStatusFlags(fd: c_int, flags: c_int) !void {
+    while (c.fcntl(fd, c.F_SETFL, flags) < 0) {
+        if (c.__errno_location().* != c.EINTR) return error.InvalidFd;
+    }
 }
 
 pub fn all(fd: c_int, bytes: []const u8) !void {
