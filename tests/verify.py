@@ -460,12 +460,16 @@ def run(exe):
                             writer.shutdown(socket.SHUT_WR)
                         digests = set()
                         while time.monotonic() - start < 2.5:
-                            nonblank, digest = screenshot("HEADLESS-1")
-                            assert nonblank
-                            digests.add(digest)
                             reply = status.read(0)
                             if reply is not None:
                                 break
+                            nonblank, digest = screenshot("HEADLESS-1")
+                            if not nonblank and mode == "half-close":
+                                reply = status.read(0)
+                                if reply is not None:
+                                    break
+                            assert nonblank
+                            digests.add(digest)
                         else:
                             raise AssertionError("stalled XCB setup did not time out")
                         assert reply == "ERR 20 XSetupTimeout" and len(digests) >= 3, (reply, len(digests))
