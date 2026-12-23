@@ -1,0 +1,592 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+import contextlib
+import ctypes
+from array import array
+from dataclasses import dataclass
+import fcntl
+from hashlib import sha256
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import termios
+import time
+import unicodedata
+
+from PIL import Image
+
+
+def eventually(fn, timeout=12):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        value = fn()
+        if value:
+            return value
+        time.sleep(.01)
+    raise AssertionError(f"timed out waiting for {fn!r}")
+
+
+def read_exact(pipe, length, timeout=8):
+    data = bytearray()
+    deadline = time.monotonic() + timeout
+    while len(data) < length:
+        assert select.select([pipe], [], [], max(0, deadline - time.monotonic()))[0], "preview read timed out"
+        chunk = os.read(pipe.fileno(), length - len(data))
+        assert chunk, "preview ended mid-frame"
+        data.extend(chunk)
+    return data
+
+
+@dataclass
+class Task:
+    state: str
+    parent: int
+    args: list
+
+    @property
+    def name(self):
+        return Path(self.args[0]).name if self.args else ""
+
+
+def task(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]
+    except FileNotFoundError:
+        return None
+    return Task(stat[0], int(stat[1]), [os.fsdecode(a) for a in args])
+
+
+def descendants(proc):
+    out = {}
+    pending = [proc.pid]
+    while pending:
+        parent = pending.pop()
+        for file in Path(f"/proc/{parent}/task").glob("*/children"):
+            try:
+                ids = file.read_text().split()
+            except FileNotFoundError:
+                continue
+            for pid in map(int, ids):
+                if pid not in out and (entry := task(pid)) is not None:
+                    out[pid] = entry
+                    pending.append(pid)
+    return out
+
+
+def frame_inodes(pid):
+    # wlroots can unmap its pool between reads; its FD still refers to the
+    # same inode as the mappings in paperx and Xvfb.
+    inodes = {int(line.split()[4]) for line in Path(f"/proc/{pid}/maps").read_text().splitlines()
+              if "/memfd:paperx-frames (deleted)" in line}
+    for fd in Path(f"/proc/{pid}/fd").iterdir():
+        with contextlib.suppress(FileNotFoundError):
+            if os.readlink(fd) == "/memfd:paperx-frames (deleted)":
+                inodes.add(fd.stat().st_ino)
+    return inodes
+
+
+@contextlib.contextmanager
+def process(*args, **kwargs):
+    p = sp.Popen(args, **kwargs)
+    try:
+        yield p
+    finally:
+        if p.poll() is None:
+            p.terminate()
+            p.send_signal(signal.SIGCONT)
+            try:
+                p.wait(5)
+            except sp.TimeoutExpired:
+                p.kill()
+                p.wait(5)
+        for handle in [p.stdin, p.stdout, p.stderr]:
+            if handle is not None:
+                handle.close()
+
+
+class Status:
+    def __init__(self, fd):
+        self.fd = fd
+        self.buf = b""
+
+    def read(self, timeout=12):
+        end = time.monotonic() + timeout
+        while b"\n" not in self.buf:
+            if not select.select([self.fd], [], [], max(0, end - time.monotonic()))[0]:
+                return None
+            data = os.read(self.fd, 8192)
+            assert data, "status pipe closed before reply"
+            self.buf += data
+        line, self.buf = self.buf.split(b"\n", 1)
+        return line.decode()
+
+
+def run(exe):
+    tools = {name: shutil.which(name) for name in ("sway", "swaymsg", "grim", "xdpyinfo", "wtype")}
+    assert all(tools.values()), f"missing fixture tools: {[n for n, path in tools.items() if not path]}"
+    # PID 1 in a container need not reap orphans. Adopt them in this fixture
+    # to distinguish a live leak from the zombies that the OS must reap.
+    libc = ctypes.CDLL(None, use_errno=True)
+    assert libc.prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+    with tempfile.TemporaryDirectory(prefix="paperx-test-") as scratch:
+        root = Path(scratch)
+        for name in ("home", "private", "runtime"):
+            (root / name).mkdir(mode=0o700)
+        clean = {"HOME": str(root / "home"), "PATH": "/usr/bin:/bin", "TMPDIR": str(root / "private"), "LC_ALL": "C"}
+        assert not {"DISPLAY", "WAYLAND_DISPLAY"} & clean.keys()
+        seen_pids = set()
+
+        def cleanup(label):
+            assert not list((root / "private").iterdir()), label
+            survivors = {pid: (entry.state, entry.parent, entry.name) for pid in seen_pids if (entry := task(pid))}
+            assert not survivors, (label, survivors)
+
+        listing = sp.check_output([exe, "--list-hacks"], env=clean, timeout=3).decode()
+        assert listing.endswith("\n")
+        rows = [line.split("\t") for line in listing.splitlines()]
+        assert all(len(row) == 3 and all(row) for row in rows)
+        ids = [row[0] for row in rows]
+        assert ids == sorted(set(ids)) and all(re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", id) for id in ids)
+        assert not set("vidwhacker webcollage xscreensaver-gfx mapscroller sonar carousel distort glslideshow "
+                       "jigsaw photopile ripples rotzoomer slidescreen slip spotlight twang zoom".split()) & set(ids)
+        assert all(not unicodedata.category(ch).startswith("C") for row in rows for field in row for ch in field)
+        assert sp.run([exe, "--list-hacks", "--fps", "8"], env=clean, capture_output=True).returncode != 0
+        cleanup("catalog")
+        print(f"catalog: {len(ids)} sorted records; excluded utilities; conflicting flags rejected")
+
+        spec = importlib.util.spec_from_file_location("paperx_catalog", Path(__file__).resolve().parents[1] / "tools/catalog.py")
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        catalog_fixture = root / "catalog-fixture"
+        xml = catalog_fixture / "share/xscreensaver/config"
+        elf = catalog_fixture / "libexec/xscreensaver"
+        xml.mkdir(parents=True)
+        elf.mkdir(parents=True)
+        for name in ("native", "elf_link", "xml_link"):
+            path = xml / f"{name}.xml"
+            path.write_text(f'<screensaver name="{name}" _label="test"><_description>test</_description></screensaver>')
+            (elf / name).write_bytes(b"\x7fELF")
+            (elf / name).chmod(0o700)
+        (elf / "elf_link").unlink()
+        (elf / "elf_link").symlink_to("native")
+        (xml / "xml_link.xml").rename(xml / "hidden")
+        (xml / "xml_link.xml").symlink_to("hidden")
+        assert [row[0] for row in builder.catalog(catalog_fixture)] == ["native"]
+        print("catalog generator: rejected same-directory executable and XML symlinks")
+
+        with process(exe, "--preview-live", "--hack", "xmatrix", env=clean, stdout=sp.DEVNULL) as p:
+            def session():
+                seen_pids.update(descendants(p))
+                return next((d for d in (root / "private").iterdir()
+                             if (d / "client.auth").is_file() and (d / "client.auth").stat().st_size > 44), None)
+
+            d = eventually(session)
+            record = (d / "client.auth").read_bytes()
+            address_len = int.from_bytes(record[2:4], "big")
+            offset = 4 + address_len
+            n = int.from_bytes(record[offset:offset + 2], "big")
+            display = ":" + record[offset + 2:offset + 2 + n].decode()
+            assert d.stat().st_mode & 0o777 == 0o700
+            for path in (d / "client.auth", d / "server.auth"):
+                assert path.stat().st_mode & 0o777 == 0o600
+            query = [tools["xdpyinfo"], "-display", display]
+            good = sp.run(query, env={**clean, "XAUTHORITY": str(d / "client.auth")}, capture_output=True, timeout=3)
+            bad = sp.run(query, env={**clean, "XAUTHORITY": str(root / "absent")}, capture_output=True, timeout=3)
+            assert good.returncode == 0 and b"dimensions:" in good.stdout
+            assert bad.returncode != 0 and b"unable to open display" in bad.stderr
+            seen_pids.update(descendants(p))
+            p.terminate()
+            assert p.wait(5) == 0
+        cleanup("authentication")
+        print("Xvfb auth: correct cookie accepted, no cookie rejected, modes 0700/0600")
+
+        for hack in ("bsod", "xmatrix", "phosphor", "starfish", "glmatrix", "flurry", "sproingies"):
+            file = root / f"{hack}.png"
+            cmd = [exe, "--export-still-png", str(file), "--hack", hack]
+            result = sp.run(cmd, env=clean, capture_output=True, timeout=14)
+            assert result.returncode == 0, (hack, result.stderr.decode())
+            assert b"using GetImage" not in result.stderr, result.stderr.decode()
+            with Image.open(file) as im:
+                assert im.size == (640, 360)
+                assert im.convert("RGB").getbbox() and any(lo < hi for lo, hi in im.convert("RGB").getextrema()), hack
+            cleanup(hack)
+            print(f"PNG: {hack} 640x360, nonblank, MIT-SHM FD path")
+
+        preview = [exe, "--preview-live", "--hack", "glmatrix"]
+        data = sp.check_output([*preview, "--frames", "6"], env=clean, timeout=12)
+        header, data = data.split(b"\n", 1)
+        frame = 384 * 216 * 4
+        assert header == b"paperx-live/1 384 216 rgba8" and len(data) == 6 * frame
+        assert data[3::4] == b"\xff" * (6 * frame // 4)
+        unique = len({sha256(data[i:i + frame]).digest() for i in range(0, len(data), frame)})
+        assert unique == 6, unique
+        print(f"preview: {header.decode()}; {len(data)} bytes, {unique}/6 distinct opaque frames")
+
+        for mode in ("closed pipe", "SIGPIPE", "SIGINT", "SIGTERM"):
+            with process(*preview, env=clean, stdout=sp.PIPE) as p:
+                assert read_exact(p.stdout, len(header) + 1) == header + b"\n"
+                read_exact(p.stdout, frame)  # Stop after renderer is genuinely running.
+                seen_pids.update(descendants(p))
+                if mode == "closed pipe":
+                    p.stdout.close()
+                else:
+                    p.send_signal(getattr(signal, mode))
+                assert p.wait(5) == 0, mode
+            cleanup(mode)
+            print(f"preview teardown: {mode}, exit 0, no live children or private directories")
+
+        for hack, sig in (("xmatrix", signal.SIGKILL), ("phosphor", signal.SIGTERM), ("phosphor", signal.SIGKILL)):
+            with process(exe, "--preview-live", "--hack", hack, env=clean, stdout=sp.PIPE) as p:
+                assert read_exact(p.stdout, len(header) + 1) == header + b"\n"
+                tracked = {}
+                # Keep the pipe flowing through phosphor's text-helper startup.
+                for _ in range(30 if hack == "phosphor" else 1):
+                    read_exact(p.stdout, frame)
+                    tracked.update(descendants(p))
+                assert {"Xvfb", hack} <= {entry.name for entry in tracked.values()}
+                seen_pids.update(tracked)
+                p.send_signal(sig)
+                assert p.wait(3) == (-sig if sig == signal.SIGKILL else 0)
+                if sig == signal.SIGKILL:
+                    def adopted_reaped():
+                        while True:
+                            try:
+                                adopted, _ = os.waitpid(-1, os.WNOHANG)
+                            except ChildProcessError:
+                                return all(task(pid) is None for pid in tracked)
+                            if adopted == 0:
+                                return False
+                            seen_pids.add(adopted)
+
+                    eventually(adopted_reaped, timeout=3)
+                    leftovers = list((root / "private").iterdir())
+                    assert len(leftovers) == 1 and (leftovers[0] / "server.auth").is_file()
+                    shutil.rmtree(leftovers[0])  # Simulate service-manager RuntimeDirectory cleanup.
+            cleanup(f"{hack} {sig.name}")
+            print(f"preview teardown: {hack} {sig.name}, no surviving tracked descendants or zombies"
+                  + (" after fixture adoption/reaping and private-directory removal" if sig == signal.SIGKILL else ""))
+
+        config = root / "sway.conf"
+        config.write_text("output HEADLESS-1 mode 640x360 pos 0 0\n"
+                          "output HEADLESS-2 mode 360x640 pos 640 0\n"
+                          "seat seat0 fallback true\n")
+        sway_env = {**clean, "PATH": os.environ["PATH"], "XDG_RUNTIME_DIR": str(root / "runtime"),
+                    "WLR_BACKENDS": "headless", "WLR_HEADLESS_OUTPUTS": "2", "WLR_RENDERER": "pixman",
+                    "WLR_LIBINPUT_NO_DEVICES": "1", "XKB_DEFAULT_LAYOUT": "us"}
+        with (root / "sway.log").open("w+") as log, process(tools["sway"], "--config", str(config), env=sway_env, stdout=log, stderr=log) as sway:
+            def wayland_socket():
+                if sway.poll() is not None:
+                    log.seek(0)
+                    raise AssertionError(f"Sway exited: {log.read()}")
+                return next((p for p in (root / "runtime").glob("wayland-*") if p.is_socket()), None)
+
+            name = eventually(wayland_socket).name
+            ipc = eventually(lambda: next(iter((root / "runtime").glob("sway-ipc.*.sock")), None))
+            sway_pid = int(ipc.name.split(".")[2])
+            display_env = {**clean, "XDG_RUNTIME_DIR": sway_env["XDG_RUNTIME_DIR"], "WAYLAND_DISPLAY": name, "SWAYSOCK": str(ipc)}
+            outputs = json.loads(sp.check_output([tools["swaymsg"], "-t", "get_outputs"], env=display_env, timeout=5))
+            expected = {"HEADLESS-1": (640, 360), "HEADLESS-2": (360, 640)}
+            assert {o["name"]: (o["rect"]["width"], o["rect"]["height"]) for o in outputs if o["active"]} == expected
+
+            def screenshot(output):
+                png = sp.check_output([tools["grim"], "-o", output, "-"], env=display_env, timeout=3)
+                with Image.open(io.BytesIO(png)) as im:
+                    rgb = im.convert("RGB")
+                    assert rgb.size == expected[output]
+                    return rgb.getbbox() is not None, sha256(rgb.tobytes()).digest()
+
+            assert not any(screenshot(out)[0] for out in expected), "compositor baseline is not black"
+
+            @contextlib.contextmanager
+            def wallpaper(*flags, stdin=None, fill_status=False):
+                read, write = os.pipe()
+                with contextlib.ExitStack() as stack:
+                    stack.callback(os.close, read)
+                    try:
+                        if fill_status:
+                            duplicate = os.dup(write)
+                            stack.callback(os.close, duplicate)
+                        p = stack.enter_context(process(exe, *flags, "--status-fd", str(write), pass_fds=(write,),
+                                                        env=display_env, stdin=stdin))
+                    finally:
+                        os.close(write)
+                    if fill_status:
+                        os.set_blocking(duplicate, False)
+                        yield p, Status(read), duplicate
+                        return
+                    yield p, Status(read)
+
+            reader, writer = socket.socketpair()
+            with reader, writer, wallpaper("--hack", "xmatrix", "--live-control", stdin=reader) as (p, status):
+                assert status.read() == "READY"
+                old = descendants(p)
+                seen_pids.update(old)
+                xvfb = [pid for pid, entry in old.items() if entry.name == "Xvfb"]
+                assert len(xvfb) == 2
+                before = {out: eventually(lambda: (lambda shot: shot[1] if shot[0] else None)(screenshot(out))) for out in expected}
+                shared = frame_inodes(p.pid)
+                assert len(shared) == 2 and shared == set().union(*(frame_inodes(pid) for pid in xvfb))
+                got = frame_inodes(sway_pid)
+                assert shared <= got, (shared, got)
+                print("Sway zero-conversion path: both Xvfb processes and Sway use the same two paperx memfd inodes")
+
+                def swap(seq, hack, previous_children, previous_frames):
+                    writer.sendall(f"HACK {seq} {hack}\n".encode())
+                    samples = 0
+                    while True:
+                        for out in expected:
+                            assert screenshot(out)[0], f"blank {out} during swap"
+                            samples += 1
+                        seen_pids.update(descendants(p))
+                        reply = status.read(0)
+                        if reply is not None:
+                            assert reply == f"OK {seq}", reply
+                            break
+                        assert samples < 1000, "swap never acknowledged"
+                    new_children = descendants(p)
+                    seen_pids.update(new_children)
+                    assert p.poll() is None and previous_children.keys().isdisjoint(new_children)
+                    assert sum(entry.name == hack for entry in new_children.values()) == 2
+                    for out in expected:
+                        nonblank, digest = screenshot(out)
+                        assert nonblank and digest != previous_frames[out]
+                    return new_children, samples
+
+                new, samples = swap(1, "flurry", old, before)
+
+                writer.sendall(b"HACK 2 unknown\n")
+                assert status.read() == "ERR 2 UnknownHack"
+                assert descendants(p).keys() == new.keys() and all(screenshot(out)[0] for out in expected)
+                print(f"Sway: READY on 640x360 and 360x640; OK 1, same PID, changed frames, {samples} nonblank swap samples; ERR 2 UnknownHack kept both sessions")
+
+                writer.sendall(b"HACK 3 sproingies\n")
+                def replacement():
+                    snapshot = descendants(p)
+                    seen_pids.update(snapshot)
+                    return next((pid for pid, entry in snapshot.items() if pid not in new and entry.name == "Xvfb"), None)
+
+                os.kill(eventually(replacement), signal.SIGTERM)
+                failure = status.read()
+                assert failure in {"ERR 3 XvfbExited", "ERR 3 XConnection", "ERR 3 XCapture"}, failure
+                assert descendants(p).keys() == new.keys() and all(screenshot(out)[0] for out in expected)
+                print(f"Sway recovery: {failure}; both active flurry sessions survived")
+                _, samples = swap(7, "xmatrix", new, {out: screenshot(out)[1] for out in expected})
+                print(f"Sway reverse swap: OK 7, GLX to 2D, same PID, {samples} nonblank samples")
+                p.terminate()
+                assert p.wait(5) == 0
+            cleanup("Sway SIGTERM")
+            print("Sway teardown: SIGTERM, exit 0, no surviving Xvfb/hack PIDs or private directories")
+
+            def stall_setup(p, writer, seq):
+                old = descendants(p)
+                seen_pids.update(old)
+                writer.sendall(f"HACK {seq} flurry\n".encode())
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    candidates = descendants(p).keys() - old.keys()
+                    if candidates:
+                        pid = min(candidates)
+                        break
+                    time.sleep(.001)
+                else:
+                    raise AssertionError("candidate was not forked")
+                seen_pids.add(pid)
+                # Hold the event loop until the real server has published its
+                # display, then suspend just that Xvfb before XCB can connect.
+                p.send_signal(signal.SIGSTOP)
+                try:
+                    eventually(lambda: task(p.pid).state == "T", timeout=1)
+
+                    def published():
+                        entry = task(pid)
+                        if not entry or entry.name != "Xvfb":
+                            return None
+                        path = Path(entry.args[entry.args.index("-auth") + 1])
+                        assert not (path.parent / "client.auth").exists(), "missed Xvfb startup boundary"
+                        # Inspect available bytes without consuming them.
+                        # The only read-side pipe belongs to -displayfd; the
+                        # status pipe is write-only and stdin is a socket.
+                        proc = Path(f"/proc/{p.pid}")
+                        for fd in (proc / "fd").iterdir():
+                            with contextlib.suppress(FileNotFoundError):
+                                if not os.readlink(fd).startswith("pipe:"):
+                                    continue
+                                flags = (proc / "fdinfo" / fd.name).read_text().splitlines()
+                                access = int(next(line.split()[1] for line in flags if line.startswith("flags:")), 8)
+                                if access & os.O_ACCMODE != os.O_RDONLY:
+                                    continue
+                                probe = os.open(fd, os.O_RDONLY | os.O_NONBLOCK)
+                                try:
+                                    available = array("i", [0])
+                                    fcntl.ioctl(probe, termios.FIONREAD, available, True)
+                                finally:
+                                    os.close(probe)
+                                if 2 <= available[0] <= 7:
+                                    return path.parent / "client.auth"
+                        return None
+
+                    client_auth = eventually(published, timeout=3)
+                    os.kill(pid, signal.SIGSTOP)
+                    eventually(lambda: task(pid).state == "T", timeout=1)
+                finally:
+                    p.send_signal(signal.SIGCONT)
+                eventually(client_auth.is_file, timeout=1)
+                eventually(lambda: len(list(Path(f"/proc/{p.pid}/task").iterdir())) > 1, timeout=1)
+                return old, pid
+
+            for mode in ("timeout", "SIGTERM", "half-close"):
+                reader, writer = socket.socketpair()
+                with reader, writer, wallpaper("--hack", "xmatrix", "--output", "HEADLESS-1", "--live-control",
+                                               stdin=reader) as (p, status):
+                    assert status.read() == "READY"
+                    old, stalled = stall_setup(p, writer, 20)
+                    start = time.monotonic()
+                    if mode == "SIGTERM":
+                        p.terminate()
+                        assert p.wait(2) == 0
+                    else:
+                        if mode == "half-close":
+                            writer.shutdown(socket.SHUT_WR)
+                        digests = set()
+                        while time.monotonic() - start < 2.5:
+                            nonblank, digest = screenshot("HEADLESS-1")
+                            assert nonblank
+                            digests.add(digest)
+                            reply = status.read(0)
+                            if reply is not None:
+                                break
+                        else:
+                            raise AssertionError("stalled XCB setup did not time out")
+                        assert reply == "ERR 20 XSetupTimeout" and len(digests) >= 3, (reply, len(digests))
+                        assert task(stalled) is None
+                        if mode == "half-close":
+                            assert p.wait(1) == 0
+                        else:
+                            assert descendants(p).keys() == old.keys()
+                    elapsed = time.monotonic() - start
+                    assert elapsed < (1.0 if mode == "SIGTERM" else 2.5), elapsed
+                cleanup(f"stalled setup {mode}")
+                print(f"Sway suspended Xvfb: {mode} finished in {elapsed:.2f}s"
+                      + (f"; {reply}, {len(digests)} distinct active frames" if mode != "SIGTERM" else ""))
+
+            for dead in ("xmatrix", "Xvfb"):
+                with wallpaper("--hack", "xmatrix", "--output", "HEADLESS-1") as (p, status):
+                    assert status.read() == "READY"
+                    old = descendants(p)
+                    seen_pids.update(old)
+                    os.kill(next(pid for pid, entry in old.items() if entry.name == dead), signal.SIGTERM)
+                    excluded = set(old)
+
+                    def next_server():
+                        snapshot = descendants(p)
+                        seen_pids.update(snapshot)
+                        return next((pid for pid, entry in snapshot.items() if pid not in excluded and entry.name == "Xvfb"), None)
+
+                    held = None
+                    for _ in range(2):
+                        failing = eventually(next_server, timeout=4)
+                        assert all(task(pid) is None for pid in excluded), "old producer not reaped promptly"
+                        os.kill(failing, signal.SIGTERM)
+                        excluded.add(failing)
+                        eventually(lambda: task(failing) is None, timeout=1)
+                        shot = screenshot("HEADLESS-1")
+                        assert shot[0] and (held is None or shot[1] == held), "last frame not preserved"
+                        held = shot[1]
+                    eventually(next_server, timeout=4)
+                    eventually(lambda: (shot := screenshot("HEADLESS-1"))[0] and shot[1] != held, timeout=4)
+                    seen_pids.update(descendants(p))
+                cleanup(f"active {dead} death")
+                print(f"Sway active {dead} death: immediately reaped old PIDs, held last frame across 2 failed recoveries, resumed")
+
+            reader, writer = socket.socketpair()
+            with reader, writer, wallpaper("--hack", "xmatrix", "--output", "HEADLESS-1", "--live-control", stdin=reader) as (p, status):
+                assert status.read() == "READY"
+                seen_pids.update(descendants(p))
+                writer.sendall(b"HACK 4 unknown\nHACK 5 unknown\n")
+                writer.shutdown(socket.SHUT_WR)
+                assert [status.read(), status.read()] == ["ERR 4 UnknownHack", "ERR 5 UnknownHack"]
+                assert p.wait(3) == 0
+            cleanup("half close")
+            print("control: socket half-close drained both replies and exited 0")
+
+            reader, writer = socket.socketpair()
+            with reader, writer, wallpaper("--hack", "xmatrix", "--output", "HEADLESS-1", "--live-control",
+                                           stdin=reader, fill_status=True) as (p, status, fill):
+                assert status.read() == "READY"
+                seen_pids.update(descendants(p))
+                with contextlib.suppress(BlockingIOError):
+                    while True:
+                        os.write(fill, b"x" * 4096)
+                writer.sendall(b"HACK 6 unknown\n")
+                start = time.monotonic()
+                writer.shutdown(socket.SHUT_WR)
+                assert p.wait(3) == 0
+                elapsed = time.monotonic() - start
+                assert 1.8 <= elapsed <= 2.8, elapsed
+            cleanup("blocked half close")
+            print(f"control: half-close with a full reply pipe exited 0 after {elapsed:.2f}s")
+
+            with wallpaper("--output", "ABSENT-OUTPUT") as (p, status):
+                assert status.read() == "WAITING_FOR_OUTPUT" and not descendants(p)
+                def switches():
+                    fields = Path(f"/proc/{p.pid}/status").read_text().splitlines()
+                    return int(next(line.split()[1] for line in fields if line.startswith("voluntary_ctxt_switches:")))
+                idle = switches()
+                time.sleep(.25)
+                assert switches() - idle <= 2, "no-output event loop is polling periodically"
+                p.terminate()
+                assert p.wait(5) == 0
+            cleanup("missing output")
+            print("Sway output filter: WAITING_FOR_OUTPUT, no Xvfb started")
+
+            with wallpaper("--hack", "xmatrix", "--screensaver", "--dismiss-on-input") as (p, status):
+                assert status.read() == "READY"
+                seen_pids.update(descendants(p))
+                sp.run([tools["wtype"], "-s", "250", "-k", "Escape", "-s", "100"],
+                       env=display_env, check=True, timeout=4)
+                assert p.wait(5) == 0
+            cleanup("screensaver")
+            print("screensaver: virtual Escape dismissed overlay, exit 0, no live children or private directories")
+
+            scales = {"HEADLESS-1": 1.25, "HEADLESS-2": 1.5}
+            for output, factor in scales.items():
+                sp.run([tools["swaymsg"], "output", output, "scale", str(factor)], env=display_env,
+                       check=True, capture_output=True, timeout=3)
+            info = json.loads(sp.check_output([tools["swaymsg"], "-t", "get_outputs"], env=display_env, timeout=3))
+            assert {o["name"]: o["scale"] for o in info if o["active"]} == scales
+            wanted = {f"{int(o['rect']['width'] * scales[o['name']] * .75 + .5)}x"
+                      f"{int(o['rect']['height'] * scales[o['name']] * .75 + .5)}x24"
+                      for o in info if o["active"]}
+            with wallpaper("--hack", "xmatrix") as (p, status):
+                assert status.read() == "READY"
+
+                def dimensions():
+                    snapshot = descendants(p)
+                    seen_pids.update(snapshot)
+                    actual = {entry.args[entry.args.index("-screen") + 2] for entry in snapshot.values() if entry.name == "Xvfb"}
+                    return actual if actual == wanted else None
+
+                print(f"Sway fractional scale: 1.25/1.5 produced Xvfb screens {', '.join(sorted(eventually(dimensions)))}")
+            cleanup("fractional scale")
+
+
+def interrupted(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupted)
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: verify.py /path/to/paperx")
+    run(str(Path(sys.argv[1]).resolve(strict=True)))

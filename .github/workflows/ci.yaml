@@ -1,0 +1,14 @@
+name: Build and test paperx
+
+on: [push, pull_request]
+
+jobs:
+  build-and-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - run: nix develop -c zig build test --summary all
+      - run: nix build . -L
+      - run: nix flake check
+      - run: nix develop -c python3 tests/verify.py ./result/bin/paperx

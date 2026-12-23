@@ -1,0 +1,7 @@
+{
+  "wayland-0.5.0-dev-lQa1kpfXAQAcgPkLlX_6VLfrYm2j07h1xvxjKbDwy5jk": {
+    "name": "zig-wayland",
+    "url": "git+https://codeberg.org/ifreund/zig-wayland.git#42a9edb1df8efd57cae0d05121ffa94d3df147c2",
+    "hash": "sha256-tHdaWvvC5Hzqa/DWyxh8MzMlwr9cgi0AbmR45DP1GhA="
+  }
+}
