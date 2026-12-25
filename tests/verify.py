@@ -1131,33 +1131,40 @@ def run(exe, cycle_repeats=1):
                     reconnect_tick(beat)
                     time.sleep(.08)
 
+                def direct_children(snap):
+                    # Compare direct paperx children so short-lived BSOD helper
+                    # grandchildren (e.g. xscreensaver-getimage) do not flake.
+                    return {pid: entry for pid, entry in snap.items() if entry.parent == p.pid}
+
                 def ready_bsod():
                     assert status.read() == "READY"
                     snap = descendants(p)
                     seen_pids.update(snap)
-                    assert [entry.name for entry in snap.values() if entry.parent == p.pid and entry.name != "Xvfb"] == ["bsod"]
+                    direct = direct_children(snap)
+                    assert [entry.name for entry in direct.values() if entry.name != "Xvfb"] == ["bsod"]
                     assert screenshot("HEADLESS-1")[0]
-                    return snap
+                    return direct
 
                 def freeze_candidate(active):
                     def freeze():
                         snap = descendants(p)
                         seen_pids.update(snap)
-                        assert active.keys() <= snap.keys(), "replacement promoted before its warmup could be interrupted"
-                        for pid, entry in snap.items():
+                        direct = direct_children(snap)
+                        assert active.keys() <= direct.keys(), "replacement promoted before its warmup could be interrupted"
+                        for pid, entry in direct.items():
                             if pid not in active and entry.name == "Xvfb":
                                 os.kill(pid, signal.SIGSTOP)
                                 return pid
 
                     candidate = eventually(freeze, timeout=3)
                     eventually(lambda: (entry := task(candidate)) and entry.state == "T", timeout=1)
-                    assert active.keys() <= descendants(p).keys()
+                    assert active.keys() <= direct_children(descendants(p)).keys()
                     return candidate
 
                 def trigger_candidate(active, first):
                     slow_tick(first)
                     slow_tick(first + 4)
-                    assert descendants(p).keys() == active.keys(), "cycle fired before two fresh bars"
+                    assert direct_children(descendants(p)).keys() == active.keys(), "cycle fired before two fresh bars"
                     # Do not sleep after the trigger; catch Xvfb before it can promote.
                     reconnect_tick(first + 8)
                     return freeze_candidate(active)
@@ -1192,7 +1199,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx:
                     progress = Status(flood.stdout.fileno())
                     assert progress.read(timeout=2) is not None, "UDP flood didn't start"
                     assert (entry := task(shutdown_candidate)) and entry.state == "T"
-                    assert active.keys() <= descendants(p).keys()
+                    assert active.keys() <= direct_children(descendants(p)).keys()
                     shutdown = time.monotonic_ns()
                     p.terminate()
                     assert p.wait(3) == 0
