@@ -9,8 +9,9 @@ pub const usage =
     \\paperx --list-hacks-json [--category all|2d|gl]
     \\paperx [--hack ID | --random-hack] [--category all|2d|gl] [--exclude-hacks ID[,ID...]]
     \\       [--cycle-seconds 5..86400 | --beat-clock [PORT] --cycle-bars 1..64]
-    \\       [--fps 1..60] [--render-scale 0.25..1.0] [--output NAME]
-    \\       [--screensaver [--dismiss-on-input]] [--status-fd FD [--live-control]]
+    \\       [--transition-ms 0..2000] [--fps 1..60] [--render-scale 0.25..1.0]
+    \\       [--output NAME] [--screensaver [--dismiss-on-input]]
+    \\       [--status-fd FD [--live-control]]
     \\paperx --export-still-png PATH [--hack ID | --random-hack] [--category all|2d|gl]
     \\       [--exclude-hacks ID[,ID...]] [--width PX] [--height PX] [--frames N]
     \\paperx --preview-live [--hack ID | --random-hack] [--category all|2d|gl]
@@ -32,6 +33,7 @@ const Flag = enum {
     @"cycle-seconds",
     @"beat-clock",
     @"cycle-bars",
+    @"transition-ms",
     fps,
     @"render-scale",
     output,
@@ -62,8 +64,14 @@ fn number(T: type, s: []const u8, lo: T, hi: T) !T {
     return n;
 }
 
+pub const max_transition_ms: u16 = 2000;
+
 pub fn parseFps(val: []const u8) !u8 {
     return number(u8, val, 1, 60);
+}
+
+pub fn parseTransitionMs(val: []const u8) !u16 {
+    return number(u16, val, 0, max_transition_ms);
 }
 
 pub fn parseScale(val: []const u8) !f64 {
@@ -112,6 +120,7 @@ pub const Options = struct {
     cycle_seconds: ?u32 = null,
     beat_clock: ?u16 = null,
     cycle_bars: ?u8 = null,
+    transition_ms: u16 = 0,
     fps: u8 = 30,
     scale: f64 = 0.75,
     output: ?[:0]const u8 = null,
@@ -180,6 +189,7 @@ pub const Options = struct {
                         .@"exclude-hacks" => o.filter.excluded = try catalog.parseExcluded(val),
                         .@"cycle-seconds" => o.cycle_seconds = try number(u32, val, 5, 86_400),
                         .@"cycle-bars" => o.cycle_bars = try number(u8, val, beat_clock.min_cycle_bars, beat_clock.max_cycle_bars),
+                        .@"transition-ms" => o.transition_ms = try parseTransitionMs(val),
                         .fps => o.fps = try parseFps(val),
                         .@"render-scale" => o.scale = try parseScale(val),
                         .output => o.output = val,
@@ -206,7 +216,7 @@ pub const Options = struct {
             .list => &.{.@"list-hacks"},
             .list_json => &.{ .@"list-hacks-json", .category },
             .help => &.{.help},
-            .wallpaper => &.{ .hack, .@"random-hack", .category, .@"exclude-hacks", .@"cycle-seconds", .@"beat-clock", .@"cycle-bars", .fps, .@"render-scale", .output, .screensaver, .@"dismiss-on-input", .@"status-fd", .@"live-control" },
+            .wallpaper => &.{ .hack, .@"random-hack", .category, .@"exclude-hacks", .@"cycle-seconds", .@"beat-clock", .@"cycle-bars", .@"transition-ms", .fps, .@"render-scale", .output, .screensaver, .@"dismiss-on-input", .@"status-fd", .@"live-control" },
             .preview => &.{ .@"preview-live", .hack, .@"random-hack", .category, .@"exclude-hacks", .fps, .width, .height, .frames },
             .still => &.{ .@"export-still-png", .hack, .@"random-hack", .category, .@"exclude-hacks", .width, .height, .frames },
             .render => &.{ .@"render-frames", .hack, .@"random-hack", .category, .@"exclude-hacks", .fps, .frames, .duration, .@"raw-rgba" },
@@ -521,4 +531,40 @@ test "beat-clock and cycle-bars parse ports, bounds, pairings, and conflicts" {
     try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--list-hacks-json", "--beat-clock", "--cycle-bars", "4" }));
     try std.testing.expectError(error.DuplicateOption, Options.parse(&.{ "--beat-clock", "--beat-clock=41920", "--cycle-bars", "4" }));
     try std.testing.expectError(error.DuplicateOption, Options.parse(&.{ "--beat-clock", "--cycle-bars", "4", "--cycle-bars", "8" }));
+}
+
+test "transition-ms defaults to zero, parses 0..2000 bounds, and rejects conflicts" {
+    const def = try Options.parse(&.{});
+    try std.testing.expectEqual(@as(u16, 0), def.transition_ms);
+
+    const zero = try Options.parse(&.{ "--transition-ms", "0" });
+    try std.testing.expectEqual(@as(u16, 0), zero.transition_ms);
+
+    const live = try Options.parse(&.{ "--transition-ms", "400", "--status-fd", "3", "--live-control" });
+    try std.testing.expectEqual(@as(u16, 400), live.transition_ms);
+    try std.testing.expect(live.control);
+
+    const cycling = try Options.parse(&.{ "--random-hack", "--cycle-seconds", "10", "--transition-ms", "2000", "--screensaver" });
+    try std.testing.expectEqual(@as(u16, 2000), cycling.transition_ms);
+
+    const beat = try Options.parse(&.{ "--beat-clock", "--cycle-bars", "4", "--transition-ms", "250" });
+    try std.testing.expectEqual(@as(u16, 250), beat.transition_ms);
+
+    for ([_][:0]const u8{ "2001", "5000", "65535", "999999999" }) |bad| {
+        try std.testing.expectError(error.OutOfRange, Options.parse(&.{ "--transition-ms", bad }));
+    }
+    for ([_][:0]const u8{ "-1", "+100", "10.5", "abc", "nan" }) |bad| {
+        try std.testing.expectError(error.InvalidNumber, Options.parse(&.{ "--transition-ms", bad }));
+    }
+    try std.testing.expectError(error.MissingValue, Options.parse(&.{"--transition-ms"}));
+    try std.testing.expectError(error.MissingValue, Options.parse(&.{ "--transition-ms", "" }));
+    try std.testing.expectError(error.MissingValue, Options.parse(&.{ "--transition-ms", "--fps", "30" }));
+    try std.testing.expectError(error.DuplicateOption, Options.parse(&.{ "--transition-ms", "100", "--transition-ms", "200" }));
+
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--list-hacks", "--transition-ms", "100" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--list-hacks-json", "--transition-ms", "100" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--help", "--transition-ms", "100" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--preview-live", "--transition-ms", "100" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--export-still-png", "a.png", "--transition-ms", "100" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--render-frames", "64x64", "--frames", "1", "--transition-ms", "100" }));
 }

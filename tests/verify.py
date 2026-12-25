@@ -227,6 +227,15 @@ def run(exe):
             ["--beat-clock", "--cycle-bars", "4", "--cycle-seconds", "10"],
             ["--beat-clock", "--cycle-bars", "4", "--live-control", "--status-fd", "3"],
             ["--preview-live", "--beat-clock", "--cycle-bars", "4"],
+            ["--transition-ms"],
+            ["--transition-ms", "-1"],
+            ["--transition-ms", "2001"],
+            ["--transition-ms", "10.5"],
+            ["--list-hacks", "--transition-ms", "200"],
+            ["--list-hacks-json", "--transition-ms", "200"],
+            ["--preview-live", "--transition-ms", "200"],
+            ["--export-still-png", str(root / "bad-transition.png"), "--transition-ms", "200"],
+            ["--render-frames", "64x64", "--frames", "1", "--transition-ms", "200"],
         ):
             assert sp.run([exe, *bad_args], env=clean, capture_output=True).returncode != 0, bad_args
         cleanup("catalog")
@@ -1158,6 +1167,147 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx:
             print("Sway PAPERBEAT/1 output disable/re-enable: interrupted candidate reaped, same PID restored bsod, "
                   f"two fresh bars started next candidate; SIGTERM during warmup and continuous UDP exited 0 in "
                   f"{(exited - shutdown) / 1e9:.3f}s with no leaks")
+
+            def capture_rgb(output):
+                png = sp.check_output([tools["grim"], "-o", output, "-"], env=display_env, timeout=3)
+                with Image.open(io.BytesIO(png)) as im:
+                    rgb = im.convert("RGB")
+                    assert rgb.size == expected[output]
+                    return rgb.getbbox() is not None, rgb.tobytes()
+
+            reader, writer = socket.socketpair()
+            with reader, writer, wallpaper("--hack", "bsod", "--render-scale", "1.0", "--transition-ms", "400",
+                                           "--output", "HEADLESS-1", "--live-control", stdin=reader) as (p, status):
+                assert status.read() == "READY"
+                seen_pids.update(descendants(p))
+                nonblank1, pre1_rgb = capture_rgb("HEADLESS-1")
+                assert nonblank1
+                time.sleep(.05)
+                nonblank2, pre2_rgb = capture_rgb("HEADLESS-1")
+                assert nonblank2
+
+                writer.sendall(b"HACK 1 xmatrix\n")
+                last_pre_ok = pre2_rgb
+                warmup_samples = 0
+                while True:
+                    reply = status.read(0)
+                    if reply is not None:
+                        assert reply == "OK 1", reply
+                        break
+                    ok_shot, rgb = capture_rgb("HEADLESS-1")
+                    assert ok_shot, "blank HEADLESS-1 while warming replacement hack for crossfade"
+                    last_pre_ok = rgb
+                    warmup_samples += 1
+                    seen_pids.update(descendants(p))
+                    assert warmup_samples < 1000, "crossfade swap never acknowledged"
+
+                t_ok = time.monotonic()
+                timeline = []
+                while time.monotonic() - t_ok < 0.70:
+                    ok_shot, rgb = capture_rgb("HEADLESS-1")
+                    elapsed_s = time.monotonic() - t_ok
+                    assert ok_shot, f"blank HEADLESS-1 during --transition-ms 400 crossfade at {elapsed_s:.3f}s"
+                    timeline.append((elapsed_s, rgb))
+
+                mid_frames = [rgb for t_s, rgb in timeline if 0.04 <= t_s <= 0.34]
+                post_frames = [rgb for t_s, rgb in timeline if t_s >= 0.50]
+                assert mid_frames and len(post_frames) >= 2, (len(mid_frames), len(post_frames))
+
+                # Bytes steady and bright in bsod (R or B channels never collide with green xmatrix)
+                # that settle to 0 once the 400ms crossfade finishes must show attenuated intermediate
+                # values 0 < mid < orig during the blend window, then return to 0 after snapshot release.
+                post_a, post_b = post_frames[-2], post_frames[-1]
+                probes = [idx for idx in range(len(pre1_rgb))
+                          if pre1_rgb[idx] == last_pre_ok[idx] >= 64 and post_a[idx] == 0 and post_b[idx] == 0]
+                assert len(probes) >= 20, f"expected steady nonblack bsod probe channels, got {len(probes)}"
+                if len(probes) > 4096:
+                    probes = probes[::len(probes) // 4096]
+                blended_frames = sum(
+                    sum(0 < mid[idx] < last_pre_ok[idx] for idx in probes) >= len(probes) * 0.7
+                    for mid in mid_frames
+                )
+                assert blended_frames >= 1, "did not observe intermediate alpha-blended pixel intensities during 400ms crossfade"
+
+                cur_children = descendants(p)
+                seen_pids.update(cur_children)
+                cur_xvfb = [pid for pid, entry in cur_children.items() if entry.name == "Xvfb"]
+                assert len(cur_xvfb) == 1
+                cur_shared = frame_inodes(p.pid)
+                assert len(cur_shared) == 1 and cur_shared == frame_inodes(cur_xvfb[0]) and cur_shared <= frame_inodes(sway_pid)
+
+                for cmd, err in ((b"TRANSITION 2 -1\n", "ERR 2 InvalidNumber"),
+                                 (b"TRANSITION 3 2001\n", "ERR 3 OutOfRange"),
+                                 (b"TRANSITION 4\n", "ERR 4 MissingTransition"),
+                                 (b"TRANSITION 5 100 extra\n", "ERR 5 ExtraArguments")):
+                    writer.sendall(cmd)
+                    assert status.read() == err
+                    assert screenshot("HEADLESS-1")[0]
+
+                # Live TRANSITION update, rapid back-to-back swap before first fade expires,
+                # live TRANSITION 0 cancelling an in-flight fade, and mid-fade SCALE cancel.
+                writer.sendall(b"TRANSITION 6 1800\n")
+                assert status.read() == "OK 6"
+                writer.sendall(b"HACK 7 bsod\n")
+                while (reply := status.read(0)) is None:
+                    assert screenshot("HEADLESS-1")[0], "blank during bsod warmup"
+                    seen_pids.update(descendants(p))
+                assert reply == "OK 7", reply
+                t_ok7 = time.monotonic()
+                assert screenshot("HEADLESS-1")[0], "blank mid-fade before rapid rebase swap"
+
+                # Trigger back-to-back swap and verify it promotes while HACK 7's 1800ms fade is still in-flight.
+                writer.sendall(b"HACK 8 xmatrix\n")
+                while (reply := status.read(0)) is None:
+                    assert screenshot("HEADLESS-1")[0], "blank during rapid back-to-back rebase warmup"
+                    seen_pids.update(descendants(p))
+                assert reply == "OK 8", reply
+                t_ok8 = time.monotonic()
+                assert t_ok8 - t_ok7 < 1.6, f"rapid rebase swap did not complete inside 1800ms fade ({t_ok8 - t_ok7:.3f}s)"
+                assert screenshot("HEADLESS-1")[0], "blank immediately after rapid rebase promotion"
+
+                # Cancel HACK 8's actively in-flight 1800ms fade directly via TRANSITION 0 (before any SCALE).
+                writer.sendall(b"TRANSITION 9 0\n")
+                assert status.read() == "OK 9"
+                assert time.monotonic() - t_ok8 < 1.5, "TRANSITION 0 did not run while fade was still in-flight"
+                assert screenshot("HEADLESS-1")[0], "blank after in-flight TRANSITION 0 cancellation"
+
+                # Re-enable fade, retune nonzero duration mid-fade, then trigger SCALE 0.5 while fade is in-flight.
+                writer.sendall(b"TRANSITION 10 1800\n")
+                assert status.read() == "OK 10"
+                writer.sendall(b"HACK 11 flurry\n")
+                while (reply := status.read(0)) is None:
+                    assert screenshot("HEADLESS-1")[0], "blank during flurry warmup"
+                    seen_pids.update(descendants(p))
+                assert reply == "OK 11", reply
+                t_ok11 = time.monotonic()
+                writer.sendall(b"TRANSITION 12 1400\n")
+                assert status.read() == "OK 12"
+                assert screenshot("HEADLESS-1")[0], "blank after mid-fade nonzero TRANSITION retune"
+
+                writer.sendall(b"SCALE 13 0.5\n")
+                while (reply := status.read(0)) is None:
+                    assert screenshot("HEADLESS-1")[0], "blank during mid-transition SCALE 0.5"
+                    seen_pids.update(descendants(p))
+                assert reply == "OK 13", reply
+                assert time.monotonic() - t_ok11 < 1.6, "SCALE 0.5 did not promote while fade was in-flight"
+                assert screenshot("HEADLESS-1")[0]
+                scaled_children = descendants(p)
+                seen_pids.update(scaled_children)
+                assert {e.args[e.args.index("-screen") + 2] for e in scaled_children.values() if e.name == "Xvfb"} == {"320x180x24"}
+
+                writer.sendall(b"TRANSITION 14 0\n")
+                assert status.read() == "OK 14"
+                writer.sendall(b"HACK 15 xmatrix\n")
+                while (reply := status.read(0)) is None:
+                    assert screenshot("HEADLESS-1")[0], "blank during TRANSITION 0 swap"
+                    seen_pids.update(descendants(p))
+                assert reply == "OK 15", reply
+                assert screenshot("HEADLESS-1")[0]
+                p.terminate()
+                assert p.wait(5) == 0
+            cleanup("Sway crossfade transitions")
+            print(f"Sway --transition-ms 400 + TRANSITION: {blended_frames}/{len(mid_frames)} intermediate blended samples "
+                  f"across {len(probes)} probe channels, zero blank frames, rapid rebase + mid-fade SCALE + TRANSITION 0 clean")
 
             scales = {"HEADLESS-1": 1.25, "HEADLESS-2": 1.5}
             for output, factor in scales.items():

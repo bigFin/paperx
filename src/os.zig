@@ -70,6 +70,12 @@ pub fn now() i64 {
     return @as(i64, ts.tv_sec) * 1000 + @divTrunc(ts.tv_nsec, 1_000_000);
 }
 
+pub fn boottimeNs() u64 {
+    var ts: c.struct_timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK_BOOTTIME, &ts);
+    return @as(u64, @intCast(@max(0, ts.tv_sec))) * std.time.ns_per_s + @as(u64, @intCast(@max(0, ts.tv_nsec)));
+}
+
 pub fn pause(ms: i32) void {
     _ = c.poll(null, 0, ms);
 }

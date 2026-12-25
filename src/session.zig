@@ -9,6 +9,16 @@ const shm = @import("shm.zig");
 const c = os.c;
 pub const warm_ms = 7000;
 
+pub const BeforeStart = struct {
+    ctx: *anyopaque,
+    prepare: *const fn (ctx: *anyopaque, slot: u1) bool,
+};
+
+pub fn readyCaptureSlot(has_request: bool, free: ?u1, now_ms: i64, due_ms: i64) ?u1 {
+    if (!has_request and free != null and now_ms >= due_ms) return free;
+    return null;
+}
+
 pub fn frameInterval(fps: u8) i64 {
     return @divFloor(999 + @as(i64, fps), @as(i64, fps));
 }
@@ -106,11 +116,16 @@ pub const Session = struct {
     }
 
     pub fn tick(s: *Session, free: ?u1, fps: u8) !?u1 {
+        return s.tickGuarded(free, fps, os.now(), null);
+    }
+
+    pub fn tickGuarded(s: *Session, free: ?u1, fps: u8, now_ms: i64, hook: ?BeforeStart) !?u1 {
         try s.server.check();
         const x = &s.capture.?;
         if (x.request != null) return x.finish(s.memory);
-        if (free != null and os.now() >= s.due) {
-            try x.start(s.memory, free.?);
+        if (readyCaptureSlot(false, free, now_ms, s.due)) |slot| {
+            if (hook) |h| if (!h.prepare(h.ctx, slot)) return null;
+            try x.start(s.memory, slot);
             s.due = os.now() + frameInterval(fps);
         }
         return null;

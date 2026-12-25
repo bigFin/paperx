@@ -8,6 +8,7 @@ pub const Command = union(enum) {
     hack: *const catalog.Hack,
     fps: u8,
     scale: f64,
+    transition: u16,
 };
 
 pub const Line = struct {
@@ -46,6 +47,11 @@ pub const Line = struct {
             const val = tok.next() orelse return error.MissingScale;
             if (tok.next() != null) return error.ExtraArguments;
             return .{ .scale = try cli.parseScale(val) };
+        }
+        if (std.mem.eql(u8, cmd, "TRANSITION")) {
+            const val = tok.next() orelse return error.MissingTransition;
+            if (tok.next() != null) return error.ExtraArguments;
+            return .{ .transition = try cli.parseTransitionMs(val) };
         }
         return error.UnknownCommand;
     }
@@ -106,6 +112,20 @@ test "live FPS and SCALE commands validate ranges, arity, sequences, and control
     try std.testing.expectError(error.InvalidNumber, (Line{ .text = "SCALE 1 -0.5" }).parse());
     try std.testing.expectError(error.InvalidSequence, (Line{ .text = "SCALE - 0.5" }).parse());
     try std.testing.expectError(error.InvalidUtf8, (Line{ .text = "SCALE 1 \xfe" }).parse());
+
+    try std.testing.expectEqual(@as(u16, 0), (try (Line{ .text = "TRANSITION 6 0" }).parse()).transition);
+    try std.testing.expectEqual(@as(u16, 400), (try (Line{ .text = "TRANSITION +7 400\r" }).parse()).transition);
+    try std.testing.expectEqual(@as(u16, 2000), (try (Line{ .text = "TRANSITION -8 2000" }).parse()).transition);
+    try std.testing.expectError(error.MissingTransition, (Line{ .text = "TRANSITION 1" }).parse());
+    try std.testing.expectError(error.ExtraArguments, (Line{ .text = "TRANSITION 1 400 extra" }).parse());
+    try std.testing.expectError(error.OutOfRange, (Line{ .text = "TRANSITION 1 2001" }).parse());
+    try std.testing.expectError(error.OutOfRange, (Line{ .text = "TRANSITION 1 999999" }).parse());
+    try std.testing.expectError(error.InvalidNumber, (Line{ .text = "TRANSITION 1 -1" }).parse());
+    try std.testing.expectError(error.InvalidNumber, (Line{ .text = "TRANSITION 1 +100" }).parse());
+    try std.testing.expectError(error.InvalidNumber, (Line{ .text = "TRANSITION 1 12.5" }).parse());
+    try std.testing.expectError(error.InvalidNumber, (Line{ .text = "TRANSITION 1 nan" }).parse());
+    try std.testing.expectError(error.InvalidSequence, (Line{ .text = "TRANSITION nope 400" }).parse());
+    try std.testing.expectError(error.InvalidCharacter, (Line{ .text = "TRANSITION 1 400\x00" }).parse());
 }
 
 test "live command drains oversized lines and preserves the next command" {

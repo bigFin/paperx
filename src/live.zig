@@ -16,10 +16,206 @@ const supervisor = @import("supervisor.zig");
 const Session = session.Session;
 const Options = @import("cli.zig").Options;
 
+pub fn transitionProgress(start_ns: u64, now_ns: u64, duration_ms: u16) f64 {
+    if (duration_ms == 0) return 1.0;
+    const duration_ns = @as(u64, duration_ms) * std.time.ns_per_ms;
+    const elapsed_ns = now_ns -| start_ns;
+    if (elapsed_ns >= duration_ns) return 1.0;
+    return @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(duration_ns));
+}
+
+pub fn blendFrames(
+    dst: []u8,
+    dst_size: shm.Size,
+    old: []const u8,
+    old_size: shm.Size,
+    new: []const u8,
+    new_size: shm.Size,
+    t: f64,
+) error{DimensionMismatch}!void {
+    if (dst_size.w != old_size.w or dst_size.h != old_size.h or
+        dst_size.w != new_size.w or dst_size.h != new_size.h or
+        dst.len != dst_size.frame or old.len != old_size.frame or new.len != new_size.frame)
+    {
+        return error.DimensionMismatch;
+    }
+    const clamped = if (std.math.isNan(t)) 1.0 else std.math.clamp(t, 0.0, 1.0);
+    const w_new: u32 = @intFromFloat(@round(clamped * 65536.0));
+    if (w_new == 0) {
+        if (dst.ptr != old.ptr) @memcpy(dst, old);
+        return;
+    }
+    if (w_new >= 65536) {
+        if (dst.ptr != new.ptr) @memcpy(dst, new);
+        return;
+    }
+    if (old.ptr == new.ptr) {
+        if (dst.ptr != old.ptr) @memcpy(dst, old);
+        return;
+    }
+    const w_old: u32 = 65536 - w_new;
+    for (0..dst.len) |i| {
+        dst[i] = @intCast((@as(u32, old[i]) * w_old + @as(u32, new[i]) * w_new + 32768) >> 16);
+    }
+}
+
+const Transition = struct {
+    from: []u8,
+    size: shm.Size,
+    anchor_ns: u64 = 0,
+    duration_ms: u16,
+    base_progress: f64 = 0.0,
+    started: bool = false,
+
+    fn init(allocator: std.mem.Allocator, reuse: ?[]u8, src: []const u8, size: shm.Size, duration_ms: u16) ?Transition {
+        if (duration_ms == 0 or src.len != size.frame) {
+            if (reuse) |old| allocator.free(old);
+            return null;
+        }
+        const buf: []u8 = if (reuse) |old| blk: {
+            if (old.len == size.frame) break :blk old;
+            allocator.free(old);
+            break :blk allocator.alloc(u8, size.frame) catch return null;
+        } else (allocator.alloc(u8, size.frame) catch return null);
+        @memcpy(buf, src);
+        return .{
+            .from = buf,
+            .size = size,
+            .duration_ms = duration_ms,
+        };
+    }
+
+    fn deinit(tr: *Transition, allocator: std.mem.Allocator) void {
+        allocator.free(tr.from);
+        tr.* = undefined;
+    }
+
+    fn start(tr: *Transition, now_ns: u64) void {
+        if (!tr.started) {
+            tr.anchor_ns = now_ns;
+            tr.started = true;
+        }
+    }
+
+    fn progress(tr: Transition, now_ns: u64) f64 {
+        if (tr.duration_ms == 0) return 1.0;
+        if (!tr.started) return tr.base_progress;
+        if (tr.base_progress >= 1.0) return 1.0;
+        const duration_ns = @as(f64, @floatFromInt(tr.duration_ms)) * std.time.ns_per_ms;
+        const elapsed_ns = @as(f64, @floatFromInt(now_ns -| tr.anchor_ns));
+        const p = tr.base_progress + (elapsed_ns / duration_ns);
+        return if (p >= 1.0) 1.0 else p;
+    }
+
+    fn remainingMs(tr: Transition, now_ns: u64) ?i64 {
+        if (!tr.started) return 0;
+        const p = tr.progress(now_ns);
+        if (p >= 1.0) return 0;
+        const rem_ns = (1.0 - p) * @as(f64, @floatFromInt(tr.duration_ms)) * std.time.ns_per_ms;
+        const rem_ms = @ceil(rem_ns / std.time.ns_per_ms);
+        return @max(1, @as(i64, @intFromFloat(rem_ms)));
+    }
+
+    fn retune(tr: *Transition, new_ms: u16, now_ns: u64) bool {
+        if (new_ms == 0) return false;
+        if (!tr.started) {
+            tr.duration_ms = new_ms;
+            return true;
+        }
+        const cur = tr.progress(now_ns);
+        if (cur >= 1.0) return false;
+        tr.base_progress = cur;
+        tr.anchor_ns = now_ns;
+        tr.duration_ms = new_ms;
+        return true;
+    }
+};
+
+fn expireTransitionState(slot: *?Transition, allocator: std.mem.Allocator, now_ns: u64) bool {
+    const tr = &(slot.* orelse return false);
+    if (tr.progress(now_ns) >= 1.0) {
+        tr.deinit(allocator);
+        slot.* = null;
+        return true;
+    }
+    return false;
+}
+
+pub fn shouldProtectPresented(transition_ms: u16, has_active_transition: bool) bool {
+    return transition_ms > 0 or has_active_transition;
+}
+
+pub fn chooseSlot(busy: [2]bool, presented: ?u1, protect_presented: bool) ?u1 {
+    if (protect_presented) if (presented) |p| {
+        const other: u1 = p ^ 1;
+        if (!busy[other]) return other;
+        if (!busy[p]) return p;
+        return null;
+    };
+    if (!busy[0]) return 0;
+    if (!busy[1]) return 1;
+    return null;
+}
+
+const PreservedFrame = struct {
+    bytes: ?[]u8 = null,
+    valid: bool = false,
+
+    fn clear(pf: *PreservedFrame) void {
+        pf.valid = false;
+    }
+
+    fn deinit(pf: *PreservedFrame, allocator: std.mem.Allocator) void {
+        if (pf.bytes) |buf| allocator.free(buf);
+        pf.* = .{};
+    }
+
+    fn saveBeforeCapture(
+        pf: *PreservedFrame,
+        allocator: std.mem.Allocator,
+        memory: shm.Memory,
+        presented: ?u1,
+        capture_slot: u1,
+        protect_presented: bool,
+    ) bool {
+        if (!protect_presented) {
+            pf.valid = false;
+            return true;
+        }
+        const p = presented orelse return true;
+        if (capture_slot != p) return true;
+        const src = memory.frame(p);
+        const buf: []u8 = if (pf.bytes) |existing| blk: {
+            if (existing.len == src.len) break :blk existing;
+            allocator.free(existing);
+            pf.bytes = null;
+            break :blk allocator.alloc(u8, src.len) catch return false;
+        } else (allocator.alloc(u8, src.len) catch return false);
+        pf.bytes = buf;
+        @memcpy(buf, src);
+        pf.valid = true;
+        return true;
+    }
+
+    fn snapshotSource(
+        pf: PreservedFrame,
+        memory: shm.Memory,
+        presented: ?u1,
+        in_flight_slot: ?u1,
+    ) ?[]const u8 {
+        const p = presented orelse return null;
+        if (pf.valid) return pf.bytes;
+        if (in_flight_slot) |req_slot| if (req_slot == p) return null;
+        return memory.frame(p);
+    }
+};
+
 const Render = struct {
     session: Session,
     buffers: [2]?*wl.Buffer = @splat(null),
     busy: [2]bool = @splat(false),
+    presented: ?u1 = null,
+    preserved: PreservedFrame = .{},
 
     fn create(size: shm.Size, hack: *const catalog.Hack, way_shm: *wl.Shm) !*Render {
         const r = try a.create(Render);
@@ -43,13 +239,31 @@ const Render = struct {
         r.busy[slot] = false;
     }
 
-    fn free(r: *const Render) ?u1 {
-        if (!r.busy[0]) return 0;
-        if (!r.busy[1]) return 1;
+    fn free(r: *const Render, protect_presented: bool) ?u1 {
+        return chooseSlot(r.busy, r.presented, protect_presented);
+    }
+
+    fn inFlightSlot(r: *const Render) ?u1 {
+        if (r.session.capture) |x| if (x.request) |req| return req.slot;
         return null;
     }
 
+    fn snapshotSource(r: *const Render) ?[]const u8 {
+        return r.preserved.snapshotSource(r.session.memory, r.presented, r.inFlightSlot());
+    }
+
+    const CaptureGuard = struct {
+        render: *Render,
+        protect: bool,
+
+        fn onBeforeStart(ctx: *anyopaque, slot: u1) bool {
+            const g: *const CaptureGuard = @ptrCast(@alignCast(ctx));
+            return g.render.preserved.saveBeforeCapture(a, g.render.session.memory, g.render.presented, slot, g.protect);
+        }
+    };
+
     fn deinit(r: *Render) void {
+        r.preserved.deinit(a);
         for (r.buffers) |b| if (b) |buf| buf.destroy();
         r.session.deinit();
         a.destroy(r);
@@ -80,6 +294,7 @@ const Output = struct {
     active: ?*Render = null,
     warm: ?*Render = null,
     retired: ?*Render = null,
+    transition: ?Transition = null,
 
     fn metadata(_: *wl.Output, event: wl.Output.Event, o: *Output) void {
         switch (event) {
@@ -181,6 +396,8 @@ const Output = struct {
             o.frame.?.setListener(*Output, frameDone, o);
         }
         r.busy[slot] = true;
+        r.presented = slot;
+        r.preserved.clear();
         const l = o.logical();
         o.viewport.?.setDestination(@intCast(l[0]), @intCast(l[1]));
         surface.attach(r.buffers[slot], 0, 0);
@@ -193,9 +410,57 @@ const Output = struct {
         o.warm = null;
     }
 
-    fn promote(o: *Output) !void {
+    fn clearTransition(o: *Output) void {
+        if (o.transition) |*tr| {
+            tr.deinit(a);
+            o.transition = null;
+        }
+    }
+
+    fn expireTransition(o: *Output, now_ns: u64) bool {
+        return expireTransitionState(&o.transition, a, now_ns);
+    }
+
+    fn applyTransition(o: *Output, r: *Render, slot: u1, now_ns: u64) void {
+        const tr = o.transition orelse return;
+        const t = tr.progress(now_ns);
+        if (t >= 1.0) {
+            o.clearTransition();
+            return;
+        }
+        const dst = r.session.memory.frame(slot);
+        const dst_size = r.session.memory.size;
+        blendFrames(dst, dst_size, tr.from, tr.size, dst, dst_size, t) catch {
+            o.clearTransition();
+        };
+    }
+
+    fn promote(o: *Output, crossfade: bool, transition_ms: u16) !void {
         const r = o.warm.?;
-        try o.present(r, r.session.first.?);
+        const slot = r.session.first.?;
+        const new_size = r.session.memory.size;
+        var next_transition: ?Transition = null;
+        if (crossfade and transition_ms > 0) {
+            if (o.active) |prev| {
+                const old_size = prev.session.memory.size;
+                if (old_size.w == new_size.w and old_size.h == new_size.h) {
+                    if (prev.snapshotSource()) |src| if (session.nonblack(src)) {
+                        const reuse: ?[]u8 = if (o.transition) |tr| blk: {
+                            o.transition = null;
+                            break :blk tr.from;
+                        } else null;
+                        next_transition = Transition.init(a, reuse, src, new_size, transition_ms);
+                    };
+                }
+            }
+        }
+        o.clearTransition();
+        o.transition = next_transition;
+        o.applyTransition(r, slot, 0);
+        o.present(r, slot) catch |err| {
+            o.clearTransition();
+            return err;
+        };
         o.warm = null;
         r.session.first = null;
         o.retired = o.active;
@@ -208,6 +473,7 @@ const Output = struct {
         if (o.viewport) |v| v.destroy();
         if (o.layer) |p| p.destroy();
         if (o.surface) |p| p.destroy();
+        o.clearTransition();
         o.cancelWarm();
         if (o.active) |r| r.deinit();
         if (o.retired) |r| r.deinit();
@@ -338,6 +604,7 @@ const Swap = struct {
     scale: f64,
     until: i64,
     control: bool,
+    crossfade: bool,
 };
 
 fn fallbackHack(current: *const catalog.Hack, filter: catalog.Filter, cycling: bool, ready: ?bool) ?*const catalog.Hack {
@@ -360,6 +627,7 @@ const App = struct {
     current: *const catalog.Hack,
     fps: u8,
     scale: f64,
+    transition_ms: u16,
     swap: ?Swap = null,
     cycle_at: ?i64 = null,
     beat_receiver: ?beat_clock.Receiver = null,
@@ -460,6 +728,34 @@ const App = struct {
         }
     }
 
+    fn setTransitionMs(app: *App, ms: u16) void {
+        app.transition_ms = ms;
+        if (ms == 0) {
+            const now_ms = os.now();
+            for (app.outputs.items) |o| {
+                const had_transition = o.transition != null;
+                o.clearTransition();
+                if (o.active) |r| {
+                    r.preserved.deinit(a);
+                    if (had_transition and !r.session.stopped) r.session.due = @min(r.session.due, now_ms);
+                }
+            }
+            return;
+        }
+        const now_ns = os.boottimeNs();
+        const now_ms = os.now();
+        for (app.outputs.items) |o| {
+            if (o.transition) |*tr| {
+                if (!tr.retune(ms, now_ns)) {
+                    o.clearTransition();
+                    if (o.active) |r| if (!r.session.stopped) {
+                        r.session.due = @min(r.session.due, now_ms);
+                    };
+                }
+            }
+        }
+    }
+
     fn fail(app: *App, err: anyerror) !void {
         for (app.outputs.items) |o| o.cancelWarm();
         const s = app.swap.?;
@@ -492,7 +788,7 @@ const App = struct {
         }
         if (try o.warm.?.session.warm(app.fps)) {
             try o.warm.?.session.server.check();
-            if (!forced) try o.promote();
+            if (!forced) try o.promote(false, 0);
         }
     }
 
@@ -529,6 +825,7 @@ const App = struct {
                             .scale = app.scale,
                             .until = os.now() + session.warm_ms,
                             .control = false,
+                            .crossfade = true,
                         };
                     }
                 }
@@ -542,12 +839,29 @@ const App = struct {
                         .scale = app.scale,
                         .until = os.now() + session.warm_ms,
                         .control = false,
+                        .crossfade = true,
                     };
                 }
             } else {
                 app.cycle_at = null;
             }
         };
+
+        var expire_ns: ?u64 = null;
+        for (app.outputs.items) |o| {
+            if (o.transition != null) {
+                const ns = expire_ns orelse blk: {
+                    const now = os.boottimeNs();
+                    expire_ns = now;
+                    break :blk now;
+                };
+                if (o.expireTransition(ns)) {
+                    if (o.active) |r| if (!r.session.stopped) {
+                        r.session.due = @min(r.session.due, os.now());
+                    };
+                }
+            }
+        }
 
         var selected: usize = 0;
         var active: usize = 0;
@@ -559,9 +873,21 @@ const App = struct {
             if (!o.configured) continue;
             if (o.active) |r| {
                 if (!r.session.stopped) {
-                    const result = r.session.tick(if (o.frame == null) r.free() else null, app.fps);
+                    const protect = shouldProtectPresented(app.transition_ms, o.transition != null);
+                    if (!protect and r.preserved.bytes != null) r.preserved.deinit(a);
+                    const capture_slot = if (o.frame == null) r.free(protect) else null;
+                    var guard: Render.CaptureGuard = .{ .render = r, .protect = protect };
+                    const result = r.session.tickGuarded(
+                        capture_slot,
+                        app.fps,
+                        os.now(),
+                        if (protect) .{ .ctx = &guard, .prepare = Render.CaptureGuard.onBeforeStart } else null,
+                    );
                     if (result) |slot| {
-                        if (slot) |s| try o.present(r, s);
+                        if (slot) |s| {
+                            if (o.transition != null) o.applyTransition(r, s, os.boottimeNs());
+                            try o.present(r, s);
+                        }
                     } else |err| {
                         // Keep the Wayland buffers and their memfd, but tear
                         // down the producer now rather than after recovery.
@@ -605,7 +931,7 @@ const App = struct {
                 try app.fail(error.NoOutput);
             } else if (warmed == selected) {
                 // Present every replacement before destroying any old buffer.
-                for (app.outputs.items) |o| if (app.outputSelected(o.*)) try o.promote();
+                for (app.outputs.items) |o| if (app.outputSelected(o.*)) try o.promote(s.crossfade, app.transition_ms);
                 app.current = s.hack;
                 app.scale = s.scale;
                 app.swap = null;
@@ -623,6 +949,19 @@ const App = struct {
                 r.deinit();
                 o.retired = null;
             }
+        }
+        // Anchor newly promoted transitions after synchronous retired-producer
+        // teardown so SIGTERM wait time never consumes short fade durations.
+        var anchor_ns: ?u64 = null;
+        for (app.outputs.items) |o| {
+            if (o.transition) |*tr| if (!tr.started) {
+                const ns = anchor_ns orelse blk: {
+                    const now = os.boottimeNs();
+                    anchor_ns = now;
+                    break :blk now;
+                };
+                tr.start(ns);
+            };
         }
         if (selected == 0) {
             app.cycle_at = null;
@@ -660,15 +999,19 @@ const App = struct {
                     .hack => |hack| {
                         @memcpy(app.seq[0..seq.len], seq);
                         app.seq_len = seq.len;
-                        app.swap = .{ .hack = hack, .scale = app.scale, .until = os.now() + session.warm_ms, .control = true };
+                        app.swap = .{ .hack = hack, .scale = app.scale, .until = os.now() + session.warm_ms, .control = true, .crossfade = true };
                     },
                     .scale => |scale| {
                         @memcpy(app.seq[0..seq.len], seq);
                         app.seq_len = seq.len;
-                        app.swap = .{ .hack = app.current, .scale = scale, .until = os.now() + session.warm_ms, .control = true };
+                        app.swap = .{ .hack = app.current, .scale = scale, .until = os.now() + session.warm_ms, .control = true, .crossfade = false };
                     },
                     .fps => |fps| {
                         app.setFps(fps);
+                        try app.status.reply(seq, {});
+                    },
+                    .transition => |ms| {
+                        app.setTransitionMs(ms);
                         try app.status.reply(seq, {});
                     },
                 }
@@ -714,9 +1057,20 @@ const App = struct {
                 session.sooner(&deadline, when);
             }
         }
+        var poll_boottime_ns: ?u64 = null;
+        const poll_now_ms = os.now();
         for (app.outputs.items) |o| {
+            if (o.transition) |tr| {
+                const ns = poll_boottime_ns orelse blk: {
+                    const now = os.boottimeNs();
+                    poll_boottime_ns = now;
+                    break :blk now;
+                };
+                if (tr.remainingMs(ns)) |rem_ms| session.sooner(&deadline, poll_now_ms + rem_ms);
+            }
             if (!app.outputSelected(o.*) or !o.configured) continue;
-            if (o.active) |r| try r.session.poll(&app.fds, &deadline, false, o.frame == null and r.free() != null);
+            const protect = shouldProtectPresented(app.transition_ms, o.transition != null);
+            if (o.active) |r| try r.session.poll(&app.fds, &deadline, false, o.frame == null and r.free(protect) != null);
             if (o.warm) |r| {
                 try r.session.poll(&app.fds, &deadline, true, true);
             } else if (o.retry != 0 or o.active == null or o.active.?.session.stopped) {
@@ -762,6 +1116,7 @@ pub fn run(opts: Options) !void {
         .current = opts.hack,
         .fps = opts.fps,
         .scale = opts.scale,
+        .transition_ms = opts.transition_ms,
         .beat_receiver = beat_receiver,
         .beat_cycler = beat_clock.Cycler.init(opts.cycle_bars orelse 1),
         .status = .{ .fd = opts.status },
@@ -801,4 +1156,248 @@ test "initial cycle fallback switches to a distinct catalog hack only before REA
         const next = fallbackHack(start, gl_only, true, null).?;
         try std.testing.expect(next.category == .gl and next.gl);
     }
+}
+
+test "alpha-blend crossfade math covers t=0, t=0.5, t=1.0, in-place aliasing, and dimension mismatch guard" {
+    const sz = try shm.Size.init(2, 1); // 8 bytes (2 pixels)
+    const old_px = [8]u8{ 0, 100, 200, 255, 10, 50, 250, 255 };
+    const new_px = [8]u8{ 255, 200, 100, 255, 30, 150, 50, 255 };
+    var out: [8]u8 = undefined;
+
+    // t = 0.0 (and negative clamping) preserves old frame exactly.
+    try blendFrames(&out, sz, &old_px, sz, &new_px, sz, 0.0);
+    try std.testing.expectEqualSlices(u8, &old_px, &out);
+    try blendFrames(&out, sz, &old_px, sz, &new_px, sz, -0.25);
+    try std.testing.expectEqualSlices(u8, &old_px, &out);
+
+    // t = 0.5 produces exact rounded midpoints across all channels.
+    try blendFrames(&out, sz, &old_px, sz, &new_px, sz, 0.5);
+    try std.testing.expectEqualSlices(u8, &.{ 128, 150, 150, 255, 20, 100, 150, 255 }, &out);
+
+    // t = 1.0 (and >1 / NaN clamping) produces new frame exactly.
+    try blendFrames(&out, sz, &old_px, sz, &new_px, sz, 1.0);
+    try std.testing.expectEqualSlices(u8, &new_px, &out);
+    try blendFrames(&out, sz, &old_px, sz, &new_px, sz, 1.5);
+    try std.testing.expectEqualSlices(u8, &new_px, &out);
+    try blendFrames(&out, sz, &old_px, sz, &new_px, sz, std.math.nan(f64));
+    try std.testing.expectEqualSlices(u8, &new_px, &out);
+
+    // In-place blending (dst aliases new presentation slot) produces identical results.
+    var inplace = new_px;
+    try blendFrames(&inplace, sz, &old_px, sz, &inplace, sz, 0.5);
+    try std.testing.expectEqualSlices(u8, &.{ 128, 150, 150, 255, 20, 100, 150, 255 }, &inplace);
+
+    // Identical frames stay invariant for arbitrary t without rounding drift.
+    for ([_]f64{ 0.01, 0.123, 0.333, 0.5, 0.75, 0.999 }) |t| {
+        try blendFrames(&out, sz, &old_px, sz, &old_px, sz, t);
+        try std.testing.expectEqualSlices(u8, &old_px, &out);
+    }
+
+    // Nonblack invariant: blending any two nonblack frames remains nonblack for every t in [0, 1].
+    const dim_old = [8]u8{ 1, 0, 0, 0, 0, 0, 0, 0 };
+    const dim_new = [8]u8{ 0, 0, 0, 0, 0, 1, 0, 0 };
+    var step: usize = 0;
+    while (step <= 100) : (step += 1) {
+        const t = @as(f64, @floatFromInt(step)) / 100.0;
+        try blendFrames(&out, sz, &dim_old, sz, &dim_new, sz, t);
+        try std.testing.expect(session.nonblack(&out));
+    }
+
+    // Mismatched dimension guard rejects width/height/slice mismatches without writing dst.
+    const other_w = try shm.Size.init(1, 2);
+    const bigger = try shm.Size.init(2, 2);
+    var big_buf: [16]u8 = @splat(99);
+    const sentinel = [8]u8{ 7, 7, 7, 7, 7, 7, 7, 7 };
+    out = sentinel;
+    try std.testing.expectError(error.DimensionMismatch, blendFrames(&out, sz, &old_px, other_w, &new_px, sz, 0.5));
+    try std.testing.expectEqualSlices(u8, &sentinel, &out);
+    try std.testing.expectError(error.DimensionMismatch, blendFrames(&out, sz, &old_px, sz, &big_buf, bigger, 0.5));
+    try std.testing.expectEqualSlices(u8, &sentinel, &out);
+    try std.testing.expectError(error.DimensionMismatch, blendFrames(out[0..4], sz, &old_px, sz, &new_px, sz, 0.5));
+
+    // Monotonic CLOCK_BOOTTIME progress calculation.
+    const ms_ns = std.time.ns_per_ms;
+    try std.testing.expectEqual(@as(f64, 1.0), transitionProgress(1000, 1000, 0));
+    try std.testing.expectEqual(@as(f64, 0.0), transitionProgress(1000 * ms_ns, 1000 * ms_ns, 400));
+    try std.testing.expectEqual(@as(f64, 0.0), transitionProgress(1000 * ms_ns, 900 * ms_ns, 400));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), transitionProgress(1000 * ms_ns, 1200 * ms_ns, 400), 1e-12);
+    try std.testing.expectEqual(@as(f64, 1.0), transitionProgress(1000 * ms_ns, 1400 * ms_ns, 400));
+    try std.testing.expectEqual(@as(f64, 1.0), transitionProgress(1000 * ms_ns, 5000 * ms_ns, 400));
+}
+
+test "slot selection keeps slot-0 preference when transition_ms==0 and preserves last-presented frame on out-of-order release" {
+    // When transition_ms == 0 and no transition is active (protect_presented = false),
+    // chooseSlot strictly prefers slot 0 first, matching baseline zero-copy behavior.
+    try std.testing.expectEqual(@as(?u1, 0), chooseSlot(.{ false, false }, null, false));
+    try std.testing.expectEqual(@as(?u1, 0), chooseSlot(.{ false, false }, 0, false));
+    try std.testing.expectEqual(@as(?u1, 0), chooseSlot(.{ false, false }, 1, false));
+    try std.testing.expectEqual(@as(?u1, 1), chooseSlot(.{ true, false }, 0, false));
+    try std.testing.expectEqual(@as(?u1, null), chooseSlot(.{ true, true }, 0, false));
+
+    // When protecting the last-presented frame, chooseSlot prefers the opposite slot,
+    // falling back to the presented slot only when the opposite slot is still held by Wayland.
+    try std.testing.expectEqual(@as(?u1, 1), chooseSlot(.{ false, false }, 0, true));
+    try std.testing.expectEqual(@as(?u1, 0), chooseSlot(.{ false, false }, 1, true));
+    try std.testing.expectEqual(@as(?u1, 1), chooseSlot(.{ true, false }, 1, true));
+
+    // Simulate out-of-order wl_buffer.release + promotion during an outstanding capture.
+    const alloc = std.testing.allocator;
+    const sz = try shm.Size.init(2, 1);
+    const mem = try shm.Memory.init(sz);
+    defer mem.deinit();
+    var preserved: PreservedFrame = .{};
+    defer preserved.deinit(alloc);
+
+    const frame_1 = [8]u8{ 10, 20, 30, 255, 40, 50, 60, 255 };
+    const frame_2 = [8]u8{ 110, 150, 210, 255, 220, 180, 90, 255 };
+    const torn_capture = [8]u8{ 3, 3, 3, 0, 9, 9, 9, 0 };
+
+    // Slot 0 presented frame_1, then slot 1 presented frame_2 (so slot 1 is last-presented).
+    @memcpy(mem.frame(0), &frame_1);
+    var presented: ?u1 = 0;
+    preserved.clear();
+    @memcpy(mem.frame(1), &frame_2);
+    presented = 1;
+    preserved.clear();
+
+    // Out-of-order release: compositor keeps slot 0 busy (frame_1) and releases slot 1 first.
+    const busy = [2]bool{ true, false };
+    const capture_slot = chooseSlot(busy, presented, true).?;
+    try std.testing.expectEqual(@as(u1, 1), capture_slot);
+
+    // Save last-presented pixels before starting X11 capture into slot 1, then clobber slot 1
+    // to simulate an in-flight XCB GetImage writing partial bytes.
+    try std.testing.expect(preserved.saveBeforeCapture(alloc, mem, presented, capture_slot, true));
+    @memcpy(mem.frame(1), &torn_capture);
+
+    // Promotion occurs while capture on slot 1 is still outstanding: snapshot MUST equal frame_2
+    // (the actual last-presented image), never rewinding to stale frame_1 in slot 0 or reading torn slot 1.
+    const snap_src = preserved.snapshotSource(mem, presented, 1).?;
+    try std.testing.expectEqualSlices(u8, &frame_2, snap_src);
+    var tr = Transition.init(alloc, null, snap_src, sz, 400).?;
+    defer tr.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, &frame_2, tr.from);
+
+    // Once a new frame finishes and presents, preserved clears and steady-state reads memory.frame(presented) directly.
+    const frame_3 = [8]u8{ 77, 88, 99, 255, 66, 55, 44, 255 };
+    @memcpy(mem.frame(1), &frame_3);
+    preserved.clear();
+    try std.testing.expectEqualSlices(u8, &frame_3, preserved.snapshotSource(mem, presented, null).?);
+}
+
+test "transition expires in event loop without new frame callbacks and anchors after retired teardown" {
+    const alloc = std.testing.allocator;
+    const ms_ns = std.time.ns_per_ms;
+    const sz = try shm.Size.init(1, 1);
+    const pixels = [4]u8{ 12, 34, 56, 255 };
+
+    var active_tr: ?Transition = Transition.init(alloc, null, &pixels, sz, 300).?;
+    errdefer if (active_tr) |*tr| tr.deinit(alloc);
+
+    // Simulate 180ms of synchronous retired-producer teardown before tr.start() is anchored.
+    const t_promote: u64 = 1_000 * ms_ns;
+    const t_after_teardown: u64 = 1_180 * ms_ns;
+    try std.testing.expectEqual(@as(f64, 0.0), active_tr.?.progress(t_promote));
+    try std.testing.expectEqual(@as(f64, 0.0), active_tr.?.progress(t_after_teardown));
+    try std.testing.expect(!expireTransitionState(&active_tr, alloc, t_after_teardown));
+
+    // Anchor after teardown: full 300ms fade budget remains intact.
+    active_tr.?.start(t_after_teardown);
+    try std.testing.expectEqual(@as(?i64, 300), active_tr.?.remainingMs(t_after_teardown));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), active_tr.?.progress(t_after_teardown + 150 * ms_ns), 1e-12);
+    try std.testing.expectEqual(@as(?i64, 150), active_tr.?.remainingMs(t_after_teardown + 150 * ms_ns));
+    // Sub-millisecond remaining time rounds up to 1ms so poll wakes at/after expiry without busy-spinning.
+    try std.testing.expectEqual(@as(?i64, 1), active_tr.?.remainingMs(t_after_teardown + 299 * ms_ns + 600_000));
+    try std.testing.expect(!expireTransitionState(&active_tr, alloc, t_after_teardown + 299 * ms_ns));
+    try std.testing.expect(active_tr != null);
+
+    // Even with zero frame callbacks / presentations, event-loop expiry frees the snapshot at 300ms.
+    try std.testing.expectEqual(@as(?i64, 0), active_tr.?.remainingMs(t_after_teardown + 300 * ms_ns));
+    try std.testing.expect(expireTransitionState(&active_tr, alloc, t_after_teardown + 300 * ms_ns));
+    try std.testing.expect(active_tr == null);
+}
+
+test "live TRANSITION duration changes preserve monotonic progress on both increase and decrease" {
+    const alloc = std.testing.allocator;
+    const ms_ns = std.time.ns_per_ms;
+    const sz = try shm.Size.init(1, 1);
+    const pixels = [4]u8{ 200, 100, 50, 255 };
+
+    // Use a small start timestamp (100ms) to verify zero timestamp-underflow rewind when stretching duration.
+    var tr = Transition.init(alloc, null, &pixels, sz, 400).?;
+    defer tr.deinit(alloc);
+    tr.start(100 * ms_ns);
+
+    // At +200ms (t = 300ms), 400ms fade is at 0.50.
+    const t1: u64 = 300 * ms_ns;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), tr.progress(t1), 1e-12);
+
+    // Increase duration mid-fade (400ms -> 1000ms): progress stays 0.50 (never rewinds to 0.20)
+    // and advances remaining 0.50 over 500ms.
+    try std.testing.expect(tr.retune(1000, t1));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), tr.progress(t1), 1e-12);
+    try std.testing.expectEqual(@as(?i64, 500), tr.remainingMs(t1));
+    const t2: u64 = 550 * ms_ns; // +250ms at 1/1000ms rate -> 0.75
+    try std.testing.expectApproxEqAbs(@as(f64, 0.75), tr.progress(t2), 1e-12);
+
+    // Decrease duration mid-fade (1000ms -> 200ms): progress stays 0.75 (never jumps or rewinds)
+    // and finishes remaining 0.25 over 50ms.
+    try std.testing.expect(tr.retune(200, t2));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.75), tr.progress(t2), 1e-12);
+    try std.testing.expectEqual(@as(?i64, 50), tr.remainingMs(t2));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.875), tr.progress(t2 + 25 * ms_ns), 1e-12);
+    try std.testing.expectEqual(@as(f64, 1.0), tr.progress(t2 + 50 * ms_ns));
+
+    // Retuning to 0 mid-fade cancels immediately.
+    var tr_cancel = Transition.init(alloc, null, &pixels, sz, 800).?;
+    defer tr_cancel.deinit(alloc);
+    tr_cancel.start(1_000 * ms_ns);
+    try std.testing.expect(!tr_cancel.retune(0, 1_200 * ms_ns));
+}
+
+test "disabled transition_ms==0 never enables protection during swap warmup and single-timestamp capture decision never skips preservation" {
+    const alloc = std.testing.allocator;
+    const sz = try shm.Size.init(2, 1);
+    const mem = try shm.Memory.init(sz);
+    defer mem.deinit();
+    var preserved: PreservedFrame = .{};
+    defer preserved.deinit(alloc);
+
+    const frame_0 = [8]u8{ 21, 42, 63, 255, 84, 105, 126, 255 };
+    const frame_1 = [8]u8{ 200, 190, 180, 255, 170, 160, 150, 255 };
+    @memcpy(mem.frame(0), &frame_0);
+    @memcpy(mem.frame(1), &frame_1);
+
+    // 1. Even while a hack swap is warming, transition_ms == 0 with no active fade
+    // keeps protect = false, preserves slot-0 preference, and never allocates a backup snapshot.
+    const disabled_protect = shouldProtectPresented(0, false);
+    try std.testing.expect(!disabled_protect);
+    try std.testing.expectEqual(@as(?u1, 0), chooseSlot(.{ false, false }, 0, disabled_protect));
+    try std.testing.expect(preserved.saveBeforeCapture(alloc, mem, 0, 0, disabled_protect));
+    try std.testing.expect(preserved.bytes == null and !preserved.valid);
+
+    // Protection activates strictly when transition_ms > 0 or an existing fade is still active.
+    try std.testing.expect(shouldProtectPresented(400, false));
+    try std.testing.expect(shouldProtectPresented(0, true));
+
+    // 2. Single-timestamp capture decision (session.readyCaptureSlot + BeforeStart hook):
+    // preservation runs from the exact same deadline check that starts capture, so
+    // clock advancement between checks cannot start capture without preserving presented.
+    const enabled_protect = shouldProtectPresented(400, false);
+    const free_slot = chooseSlot(.{ true, false }, 1, enabled_protect); // out-of-order release -> slot 1 (presented)
+    try std.testing.expectEqual(@as(?u1, 1), free_slot);
+
+    const due_ms: i64 = 1_000;
+    // Before deadline (now = 999) or while a request is already in flight: no capture and no allocation.
+    try std.testing.expectEqual(@as(?u1, null), session.readyCaptureSlot(false, free_slot, 999, due_ms));
+    try std.testing.expectEqual(@as(?u1, null), session.readyCaptureSlot(true, free_slot, 1_000, due_ms));
+    try std.testing.expect(preserved.bytes == null and !preserved.valid);
+
+    // At deadline (now = 1000): the single readyCaptureSlot decision triggers both preservation and capture together.
+    const start_slot = session.readyCaptureSlot(false, free_slot, 1_000, due_ms).?;
+    try std.testing.expectEqual(@as(u1, 1), start_slot);
+    try std.testing.expect(preserved.saveBeforeCapture(alloc, mem, 1, start_slot, enabled_protect));
+    try std.testing.expect(preserved.valid);
+    @memcpy(mem.frame(1), &([8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 }));
+    try std.testing.expectEqualSlices(u8, &frame_1, preserved.snapshotSource(mem, 1, 1).?);
 }

@@ -10,8 +10,8 @@ nix build . -L
 ./result/bin/paperx --list-hacks
 ./result/bin/paperx --list-hacks-json --category gl
 ./result/bin/paperx --hack xmatrix --output DP-1
-./result/bin/paperx --random-hack --category 2d --exclude-hacks bsod --cycle-seconds 60
-./result/bin/paperx --random-hack --beat-clock --cycle-bars 4
+./result/bin/paperx --random-hack --category 2d --exclude-hacks bsod --cycle-seconds 60 --transition-ms 400
+./result/bin/paperx --random-hack --beat-clock --cycle-bars 4 --transition-ms 400
 ./result/bin/paperx --screensaver --dismiss-on-input --hack flurry
 ./result/bin/paperx --export-still-png still.png --hack bsod
 ./result/bin/paperx --preview-live --hack glmatrix --frames 6 > preview.rgba
@@ -35,10 +35,23 @@ new distinct random hack without blank frames, and is mutually exclusive with
 - `--beat-clock [PORT] --cycle-bars N` (mutually exclusive with
   `--cycle-seconds`) listens on IPv4 loopback UDP `127.0.0.1:<port>` (default
   `41920`, unprivileged ports `1024..65535`) for `PAPERBEAT/1` text or JSON
-  transport packets from Artery / Ableton Live and warm-swaps every `N` bars
-  (`1` to `64`) on bar boundaries. Receiver locks use kernel `SO_TIMESTAMPNS`
-  timestamps and `CLOCK_BOOTTIME` suspend-aware 2-second expiry, so stale
-  packets or system resume never trigger phantom swaps.
+  transport packets from Artery / Ableton Live and rotates every `N` bars
+  (`1` to `64`). Reaching the bar boundary starts warming the replacement hack
+  in the background and switches cleanly once every selected output has a ready
+  replacement frame. Receiver locks use kernel `SO_TIMESTAMPNS` timestamps and
+  `CLOCK_BOOTTIME` suspend-aware 2-second expiry, so stale packets or system
+  resume never trigger phantom swaps.
+
+Pass `--transition-ms 0..2000` (default `0`) in wallpaper or screensaver mode
+to crossfade hack swaps smoothly over the given duration in milliseconds. Right
+before activating a warmed replacement hack (from `--live-control` `HACK`,
+`--cycle-seconds`, or `--cycle-bars`), `paperx` snapshots each output's
+outgoing frame, alpha-blends from that snapshot into incoming frames using
+monotonic `CLOCK_BOOTTIME` progress, and frees the snapshot once the transition
+finishes to return to zero-copy presentation. Output resizes and `SCALE`
+changes switch directly at the new resolution, and rapid back-to-back hack
+swaps rebase cleanly from the current blended frame. With the default `0`,
+swaps switch immediately with zero snapshot or blend overhead.
 
 Wallpaper renders at up to 30 fps and 75% of
 the output's pixel size by default. It uses the preferred fractional scale
@@ -89,6 +102,10 @@ Wayland commits, or `WAITING_FOR_OUTPUT` when no output matches. With
 - `SCALE <seq> <0.25..1.0>` performs a transactional warm-swap to the new
   render scale, keeping the old wallpaper visible until new scaled frames are
   ready on every selected output.
+- `TRANSITION <seq> <0..2000>` updates the hack crossfade duration in
+  milliseconds live. Passing `0` cancels any in-flight fade immediately and
+  releases its snapshot; nonzero values preserve any in-flight fade's current
+  progress without rewinding and finish the remaining blend at the new rate.
 
 The status stream replies `OK <seq>\n` or `ERR <seq> <reason>\n`. Closing or
 half-closing stdin gives the engine up to two seconds to finish pending replies.
@@ -102,9 +119,12 @@ is given. The preview stream is a single ASCII header
 frames. Accept dimensions from 1 to 8192, fps from 1 to 60, and wallpaper
 render scale from 0.25 to 1.0.
 
-For video export, use `--render-frames WxH [--hack ID] [--fps 1..60] [--raw-rgba]`
+For video export, use
+`--render-frames WxH [--hack ID | --random-hack [--category all|2d|gl] [--exclude-hacks ID[,ID...]]] [--fps 1..60] [--raw-rgba]`
 with exactly one of `--duration SECONDS` or `--frames N`. Export defaults to
-`glmatrix` at 30 fps, accepts dimensions from 1 to 8192, and waits for a
+`glmatrix` at 30 fps (or picks a filtered random catalog hack when
+`--random-hack` is passed, optionally narrowed with `--category` and
+`--exclude-hacks`), accepts dimensions from 1 to 8192, and waits for a
 nonblack first frame. Duration accepts whole or decimal seconds from 1 to 600
 and rounds up to a whole frame. Use `--frames` to request an exact count from
 1 to 100,000. Like preview, it writes the `paperx-live/1` header followed by
