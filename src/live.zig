@@ -332,6 +332,18 @@ const Pipe = struct {
     }
 };
 
+const Swap = struct {
+    hack: *const catalog.Hack,
+    scale: f64,
+    until: i64,
+    control: bool,
+};
+
+fn fallbackHack(current: *const catalog.Hack, cycle_seconds: ?u32, ready: ?bool) ?*const catalog.Hack {
+    if (cycle_seconds != null and ready != true) return catalog.random(current);
+    return null;
+}
+
 const App = struct {
     opts: Options,
     display: *wl.Display,
@@ -345,8 +357,10 @@ const App = struct {
     registry_error: bool = false,
     dismissed: bool = false,
     current: *const catalog.Hack,
-    target: ?*const catalog.Hack = null,
-    target_until: i64 = 0,
+    fps: u8,
+    scale: f64,
+    swap: ?Swap = null,
+    cycle_at: ?i64 = null,
     awaiting_flush: bool = false,
     seq: [control.limit]u8 = undefined,
     seq_len: usize = 0,
@@ -427,10 +441,31 @@ const App = struct {
         return std.mem.eql(u8, name, o.name orelse return false);
     }
 
+    fn setFps(app: *App, fps: u8) void {
+        const old_interval = session.frameInterval(app.fps);
+        const new_interval = session.frameInterval(fps);
+        app.fps = fps;
+        if (old_interval == new_interval) return;
+        for (app.outputs.items) |o| {
+            if (o.active) |r| if (!r.session.stopped and r.session.due != 0) {
+                r.session.due = r.session.due - old_interval + new_interval;
+            };
+            if (o.warm) |r| if (!r.session.stopped and r.session.due != 0) {
+                r.session.due = r.session.due - old_interval + new_interval;
+            };
+        }
+    }
+
     fn fail(app: *App, err: anyerror) !void {
         for (app.outputs.items) |o| o.cancelWarm();
-        app.target = null;
-        try app.status.reply(app.seq[0..app.seq_len], err);
+        const s = app.swap.?;
+        app.swap = null;
+        if (s.control) {
+            try app.status.reply(app.seq[0..app.seq_len], err);
+        } else {
+            std.log.warn("auto-cycle to {s} failed: {s}", .{ s.hack.id, @errorName(err) });
+            app.cycle_at = if (err == error.NoOutput) null else os.now() + 2000;
+        }
     }
 
     fn warm(app: *App, o: *Output, size: shm.Size, hack: *const catalog.Hack, forced: bool) !void {
@@ -445,7 +480,7 @@ const App = struct {
             };
             o.warm = try Render.create(size, hack, app.way_shm.?);
         }
-        if (try o.warm.?.session.warm(app.opts.fps)) {
+        if (try o.warm.?.session.warm(app.fps)) {
             try o.warm.?.session.server.check();
             if (!forced) try o.promote();
         }
@@ -469,6 +504,23 @@ const App = struct {
                 s.deinit();
             } else i += 1;
         }
+        if (app.swap == null) if (app.cycle_at) |when| if (os.now() >= when) {
+            var any_selected = false;
+            for (app.outputs.items) |o| if (app.outputSelected(o.*)) {
+                any_selected = true;
+                break;
+            };
+            if (any_selected) {
+                app.swap = .{
+                    .hack = catalog.random(app.current),
+                    .scale = app.scale,
+                    .until = os.now() + session.warm_ms,
+                    .control = false,
+                };
+            } else {
+                app.cycle_at = null;
+            }
+        };
 
         var selected: usize = 0;
         var active: usize = 0;
@@ -480,7 +532,7 @@ const App = struct {
             if (!o.configured) continue;
             if (o.active) |r| {
                 if (!r.session.stopped) {
-                    const result = r.session.tick(if (o.frame == null) r.free() else null, app.opts.fps);
+                    const result = r.session.tick(if (o.frame == null) r.free() else null, app.fps);
                     if (result) |slot| {
                         if (slot) |s| try o.present(r, s);
                     } else |err| {
@@ -491,13 +543,22 @@ const App = struct {
                     }
                 }
             }
-            if (app.target != null or os.now() >= o.retry) {
+            if (app.swap != null or os.now() >= o.retry) {
                 o.retry = 0;
-                const size = o.size(app.opts.scale);
-                const result = if (size) |sz| app.warm(o, sz, app.target orelse app.current, app.target != null) else |err| err;
+                const target_hack = if (app.swap) |s| s.hack else app.current;
+                const target_scale = if (app.swap) |s| s.scale else app.scale;
+                const size = o.size(target_scale);
+                const result = if (size) |sz| app.warm(o, sz, target_hack, app.swap != null) else |err| err;
                 result catch |err| {
-                    if (app.target != null) {
+                    if (app.swap != null) {
                         try app.fail(err);
+                        return;
+                    }
+                    if (fallbackHack(app.current, app.opts.cycle_seconds, app.ready)) |next| {
+                        std.log.warn("cannot start initial {s} on {s} ({s}); falling back to {s}", .{ app.current.id, o.name orelse "output", @errorName(err), next.id });
+                        app.current = next;
+                        for (app.outputs.items) |out| out.cancelWarm();
+                        o.retry = os.now() + 2000;
                         return;
                     }
                     std.log.warn("cannot start {s} on {s}: {s}", .{ app.current.id, o.name orelse "output", @errorName(err) });
@@ -512,16 +573,21 @@ const App = struct {
                 warmed += 1;
             };
         }
-        if (app.target) |hack| {
+        if (app.swap) |s| {
             if (selected == 0) {
                 try app.fail(error.NoOutput);
             } else if (warmed == selected) {
                 // Present every replacement before destroying any old buffer.
                 for (app.outputs.items) |o| if (app.outputSelected(o.*)) try o.promote();
-                app.current = hack;
-                app.target = null;
-                app.awaiting_flush = true;
-            } else if (os.now() >= app.target_until) {
+                app.current = s.hack;
+                app.scale = s.scale;
+                app.swap = null;
+                if (s.control) {
+                    app.awaiting_flush = true;
+                } else if (app.opts.cycle_seconds) |secs| {
+                    app.cycle_at = os.now() + @as(i64, secs) * 1000;
+                }
+            } else if (os.now() >= s.until) {
                 try app.fail(error.WarmupTimeout);
             }
         }
@@ -531,6 +597,13 @@ const App = struct {
                 o.retired = null;
             }
         }
+        if (selected == 0) {
+            app.cycle_at = null;
+        } else if (selected == active and app.swap == null and app.cycle_at == null) {
+            if (app.opts.cycle_seconds) |secs| {
+                app.cycle_at = os.now() + @as(i64, secs) * 1000;
+            }
+        }
         if (!app.awaiting_flush and (selected == 0 or selected == active)) {
             const is_ready = selected != 0;
             if (app.ready != is_ready and app.status.note(if (is_ready) "READY\n" else "WAITING_FOR_OUTPUT\n")) app.ready = is_ready;
@@ -538,7 +611,7 @@ const App = struct {
     }
 
     fn readControl(app: *App) !void {
-        if (app.target != null or app.awaiting_flush or app.status.pending() or app.eof) return;
+        if (app.swap != null or app.awaiting_flush or app.status.pending() or app.eof) return;
         var i: usize = 0;
         while (i < 1024) : (i += 1) {
             var byte: [1]u8 = undefined;
@@ -552,11 +625,23 @@ const App = struct {
             }
             const line = app.reader.push(byte[0]) orelse continue;
             const seq = line.sequence() orelse continue;
-            if (line.parse()) |hack| {
-                @memcpy(app.seq[0..seq.len], seq);
-                app.seq_len = seq.len;
-                app.target = hack;
-                app.target_until = os.now() + session.warm_ms;
+            if (line.parse()) |cmd| {
+                switch (cmd) {
+                    .hack => |hack| {
+                        @memcpy(app.seq[0..seq.len], seq);
+                        app.seq_len = seq.len;
+                        app.swap = .{ .hack = hack, .scale = app.scale, .until = os.now() + session.warm_ms, .control = true };
+                    },
+                    .scale => |scale| {
+                        @memcpy(app.seq[0..seq.len], seq);
+                        app.seq_len = seq.len;
+                        app.swap = .{ .hack = app.current, .scale = scale, .until = os.now() + session.warm_ms, .control = true };
+                    },
+                    .fps => |fps| {
+                        app.setFps(fps);
+                        try app.status.reply(seq, {});
+                    },
+                }
                 return;
             } else |err| {
                 try app.status.reply(seq, err);
@@ -578,7 +663,7 @@ const App = struct {
             .AGAIN => way_events |= c.POLLOUT,
             else => return error.WaylandFlush,
         }
-        const can_read = app.target == null and !app.awaiting_flush and !app.status.pending();
+        const can_read = app.swap == null and !app.awaiting_flush and !app.status.pending();
         const base = [_]c.struct_pollfd{
             .{ .fd = app.display.getFd(), .events = way_events, .revents = 0 },
             .{ .fd = if (app.opts.control and !app.eof and (can_read or app.drain_until == null)) 0 else -1, .events = (if (app.drain_until == null) @as(c_short, c.POLLRDHUP) else 0) | (if (can_read) @as(c_short, c.POLLIN) else 0), .revents = 0 },
@@ -588,7 +673,7 @@ const App = struct {
         try app.fds.appendSlice(a, &base);
         try session.watch(&app.fds, os.signal_fd);
         var deadline = app.drain_until;
-        if (app.target != null) session.sooner(&deadline, app.target_until);
+        if (app.swap) |s| session.sooner(&deadline, s.until) else if (app.cycle_at) |when| session.sooner(&deadline, when);
         for (app.outputs.items) |o| {
             if (!app.outputSelected(o.*) or !o.configured) continue;
             if (o.active) |r| try r.session.poll(&app.fds, &deadline, false, o.frame == null and r.free() != null);
@@ -629,7 +714,7 @@ pub fn run(opts: Options) !void {
     defer display.disconnect();
     const registry = try display.getRegistry();
     defer registry.destroy();
-    var app: App = .{ .opts = opts, .display = display, .current = opts.hack, .status = .{ .fd = opts.status } };
+    var app: App = .{ .opts = opts, .display = display, .current = opts.hack, .fps = opts.fps, .scale = opts.scale, .status = .{ .fd = opts.status } };
     defer app.deinit();
     registry.setListener(*App, App.globals, &app);
     if (display.roundtrip() != .SUCCESS or app.registry_error) return error.WaylandRegistry;
@@ -643,7 +728,20 @@ pub fn run(opts: Options) !void {
         if (app.drain_until) |until| if (os.now() >= until) break;
         try app.update();
         try app.status.flush();
-        if (opts.control and (app.status.fd == null or (app.eof and app.target == null and !app.awaiting_flush and !app.status.pending()))) break;
+        if (opts.control and (app.status.fd == null or (app.eof and app.swap == null and !app.awaiting_flush and !app.status.pending()))) break;
         try app.wait();
+    }
+}
+
+test "initial cycle fallback switches to a distinct catalog hack only before READY" {
+    const start = catalog.find("xmatrix").?;
+    try std.testing.expect(fallbackHack(start, null, null) == null);
+    try std.testing.expect(fallbackHack(start, 60, true) == null);
+    for ([_]?bool{ null, false }) |ready| {
+        for (0..16) |_| {
+            const next = fallbackHack(start, 60, ready).?;
+            try std.testing.expect(catalog.find(next.id) == next);
+            try std.testing.expect(next != start);
+        }
     }
 }

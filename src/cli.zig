@@ -5,11 +5,12 @@ const shm = @import("shm.zig");
 
 pub const usage =
     \\paperx --list-hacks
-    \\paperx [--hack ID] [--fps 1..60] [--render-scale 0.25..1.0] [--output NAME]
-    \\       [--screensaver [--dismiss-on-input]] [--status-fd FD [--live-control]]
-    \\paperx --export-still-png PATH [--hack ID] [--width PX] [--height PX] [--frames N]
-    \\paperx --preview-live [--hack ID] [--width PX] [--height PX] [--fps 1..60] [--frames N]
-    \\paperx --render-frames WxH [--hack ID] [--fps 1..60] [--raw-rgba]
+    \\paperx [--hack ID | --random-hack] [--cycle-seconds 5..86400] [--fps 1..60]
+    \\       [--render-scale 0.25..1.0] [--output NAME] [--screensaver [--dismiss-on-input]]
+    \\       [--status-fd FD [--live-control]]
+    \\paperx --export-still-png PATH [--hack ID | --random-hack] [--width PX] [--height PX] [--frames N]
+    \\paperx --preview-live [--hack ID | --random-hack] [--width PX] [--height PX] [--fps 1..60] [--frames N]
+    \\paperx --render-frames WxH [--hack ID | --random-hack] [--fps 1..60] [--raw-rgba]
     \\       (--duration SECONDS | --frames N)
     \\
 ;
@@ -18,6 +19,8 @@ const Flag = enum {
     help,
     @"list-hacks",
     hack,
+    @"random-hack",
+    @"cycle-seconds",
     fps,
     @"render-scale",
     output,
@@ -43,9 +46,21 @@ pub fn decimal(s: []const u8) bool {
 
 fn number(T: type, s: []const u8, lo: T, hi: T) !T {
     if (!decimal(s)) return error.InvalidNumber;
-    const n = std.fmt.parseInt(T, s, 10) catch return error.InvalidNumber;
+    const n = std.fmt.parseInt(T, s, 10) catch |err| return if (err == error.Overflow) error.OutOfRange else error.InvalidNumber;
     if (n < lo or n > hi) return error.OutOfRange;
     return n;
+}
+
+pub fn parseFps(val: []const u8) !u8 {
+    return number(u8, val, 1, 60);
+}
+
+pub fn parseScale(val: []const u8) !f64 {
+    if (val.len == 0) return error.InvalidNumber;
+    for (val) |b| if (!std.ascii.isDigit(b) and b != '.') return error.InvalidNumber;
+    const scale = std.fmt.parseFloat(f64, val) catch return error.InvalidNumber;
+    if (!(scale >= 0.25 and scale <= 1.0)) return error.OutOfRange;
+    return scale;
 }
 
 fn renderSize(value: []const u8) !shm.Size {
@@ -81,6 +96,8 @@ fn durationFrames(value: []const u8, fps: u8) !u32 {
 pub const Options = struct {
     mode: enum { help, list, wallpaper, still, preview, render } = .wallpaper,
     hack: *const catalog.Hack = catalog.find("glmatrix").?,
+    random_hack: bool = false,
+    cycle_seconds: ?u32 = null,
     fps: u8 = 30,
     scale: f64 = 0.75,
     output: ?[:0]const u8 = null,
@@ -113,6 +130,7 @@ pub const Options = struct {
             switch (flag) {
                 .help => o.mode = .help,
                 .@"list-hacks" => o.mode = .list,
+                .@"random-hack" => o.random_hack = true,
                 .@"preview-live" => o.mode = .preview,
                 .@"raw-rgba" => o.raw_rgba = true,
                 .screensaver => o.screensaver = true,
@@ -124,12 +142,9 @@ pub const Options = struct {
                     const val = args[i];
                     switch (flag) {
                         .hack => o.hack = catalog.find(val) orelse return error.UnknownHack,
-                        .fps => o.fps = try number(u8, val, 1, 60),
-                        .@"render-scale" => {
-                            for (val) |b| if (!std.ascii.isDigit(b) and b != '.') return error.InvalidNumber;
-                            o.scale = std.fmt.parseFloat(f64, val) catch return error.InvalidNumber;
-                            if (!(o.scale >= 0.25 and o.scale <= 1.0)) return error.OutOfRange;
-                        },
+                        .@"cycle-seconds" => o.cycle_seconds = try number(u32, val, 5, 86_400),
+                        .fps => o.fps = try parseFps(val),
+                        .@"render-scale" => o.scale = try parseScale(val),
                         .output => o.output = val,
                         .@"status-fd" => o.status = try number(i32, val, 3, std.math.maxInt(i32)),
                         .@"export-still-png" => {
@@ -153,13 +168,15 @@ pub const Options = struct {
         const flags: []const Flag = switch (o.mode) {
             .list => &.{.@"list-hacks"},
             .help => &.{.help},
-            .wallpaper => &.{ .hack, .fps, .@"render-scale", .output, .screensaver, .@"dismiss-on-input", .@"status-fd", .@"live-control" },
-            .preview => &.{ .@"preview-live", .hack, .fps, .width, .height, .frames },
-            .still => &.{ .@"export-still-png", .hack, .width, .height, .frames },
-            .render => &.{ .@"render-frames", .hack, .fps, .frames, .duration, .@"raw-rgba" },
+            .wallpaper => &.{ .hack, .@"random-hack", .@"cycle-seconds", .fps, .@"render-scale", .output, .screensaver, .@"dismiss-on-input", .@"status-fd", .@"live-control" },
+            .preview => &.{ .@"preview-live", .hack, .@"random-hack", .fps, .width, .height, .frames },
+            .still => &.{ .@"export-still-png", .hack, .@"random-hack", .width, .height, .frames },
+            .render => &.{ .@"render-frames", .hack, .@"random-hack", .fps, .frames, .duration, .@"raw-rgba" },
         };
         for (flags) |flag| allowed.insert(flag);
         if (!allowed.supersetOf(seen)) return error.ConflictingOptions;
+        if (seen.contains(.hack) and o.random_hack) return error.ConflictingOptions;
+        if (o.control and o.cycle_seconds != null) return error.ConflictingOptions;
         if (o.dismiss and !o.screensaver) return error.DismissRequiresScreensaver;
         if (o.control and o.status == null) return error.LiveControlRequiresStatusFd;
         if (o.mode == .preview) {
@@ -174,6 +191,7 @@ pub const Options = struct {
                 o.frames = try durationFrames(value, o.fps);
             } else if (o.frames == null) return error.RenderLengthRequired;
         }
+        if (o.random_hack) o.hack = catalog.random(null);
         return o;
     }
 };
@@ -269,4 +287,51 @@ test "CLI rejects conflicting modes and invalid values" {
     try std.testing.expectError(error.OutOfRange, Options.parse(&.{ "--preview-live", "--width", "8193" }));
     try std.testing.expectError(error.InvalidNumber, Options.parse(&.{ "--render-scale", "nan" }));
     try std.testing.expectError(error.DuplicateOption, Options.parse(&.{ "--fps", "1", "--fps", "2" }));
+}
+
+test "random-hack and cycle-seconds parse valid bounds and reject conflicts" {
+    const random_wallpaper = try Options.parse(&.{"--random-hack"});
+    try std.testing.expect(random_wallpaper.mode == .wallpaper);
+    try std.testing.expect(random_wallpaper.random_hack);
+    try std.testing.expect(catalog.find(random_wallpaper.hack.id) == random_wallpaper.hack);
+    try std.testing.expect(random_wallpaper.cycle_seconds == null);
+
+    const rotating = try Options.parse(&.{ "--random-hack", "--cycle-seconds", "5", "--screensaver" });
+    try std.testing.expect(rotating.mode == .wallpaper and rotating.screensaver and rotating.random_hack);
+    try std.testing.expectEqual(@as(u32, 5), rotating.cycle_seconds.?);
+
+    const max_cycle = try Options.parse(&.{ "--hack", "xmatrix", "--cycle-seconds", "86400" });
+    try std.testing.expectEqualStrings("xmatrix", max_cycle.hack.id);
+    try std.testing.expect(!max_cycle.random_hack);
+    try std.testing.expectEqual(@as(u32, 86_400), max_cycle.cycle_seconds.?);
+
+    const random_preview = try Options.parse(&.{ "--preview-live", "--random-hack" });
+    try std.testing.expect(random_preview.mode == .preview and random_preview.random_hack);
+    try std.testing.expect(catalog.find(random_preview.hack.id) == random_preview.hack);
+
+    const random_still = try Options.parse(&.{ "--export-still-png", "rand.png", "--random-hack" });
+    try std.testing.expect(random_still.mode == .still and random_still.random_hack);
+
+    const random_render = try Options.parse(&.{ "--render-frames", "64x64", "--frames", "1", "--random-hack" });
+    try std.testing.expect(random_render.mode == .render and random_render.random_hack);
+
+    const random_live = try Options.parse(&.{ "--random-hack", "--status-fd", "3", "--live-control" });
+    try std.testing.expect(random_live.random_hack and random_live.control);
+
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--random-hack", "--hack", "xmatrix" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--hack", "xmatrix", "--random-hack" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--list-hacks", "--random-hack" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--help", "--random-hack" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--cycle-seconds", "60", "--status-fd", "3", "--live-control" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--live-control", "--status-fd", "3", "--cycle-seconds", "60" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--preview-live", "--cycle-seconds", "60" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--export-still-png", "a.png", "--cycle-seconds", "60" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--render-frames", "64x64", "--frames", "1", "--cycle-seconds", "60" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--list-hacks", "--cycle-seconds", "60" }));
+    for ([_][:0]const u8{ "0", "4", "86401", "999999999999" }) |bad|
+        try std.testing.expectError(error.OutOfRange, Options.parse(&.{ "--cycle-seconds", bad }));
+    for ([_][:0]const u8{ "-5", "10.5", "abc" }) |bad|
+        try std.testing.expectError(error.InvalidNumber, Options.parse(&.{ "--cycle-seconds", bad }));
+    try std.testing.expectError(error.DuplicateOption, Options.parse(&.{ "--random-hack", "--random-hack" }));
+    try std.testing.expectError(error.DuplicateOption, Options.parse(&.{ "--cycle-seconds", "10", "--cycle-seconds", "20" }));
 }

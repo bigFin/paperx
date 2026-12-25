@@ -161,7 +161,16 @@ def run(exe):
         assert not set("vidwhacker webcollage xscreensaver-gfx mapscroller sonar carousel distort glslideshow "
                        "jigsaw photopile ripples rotzoomer slidescreen slip spotlight twang zoom".split()) & set(ids)
         assert all(not unicodedata.category(ch).startswith("C") for row in rows for field in row for ch in field)
-        assert sp.run([exe, "--list-hacks", "--fps", "8"], env=clean, capture_output=True).returncode != 0
+        id_set = set(ids)
+        for bad_args in (
+            ["--list-hacks", "--fps", "8"],
+            ["--random-hack", "--hack", "xmatrix"],
+            ["--cycle-seconds", "4"],
+            ["--cycle-seconds", "86401"],
+            ["--cycle-seconds", "10", "--live-control", "--status-fd", "3"],
+            ["--preview-live", "--cycle-seconds", "10"],
+        ):
+            assert sp.run([exe, *bad_args], env=clean, capture_output=True).returncode != 0, bad_args
         cleanup("catalog")
         print(f"catalog: {len(ids)} sorted records; excluded utilities; conflicting flags rejected")
 
@@ -484,8 +493,91 @@ def run(exe):
                 assert failure in {"ERR 3 XvfbExited", "ERR 3 XConnection", "ERR 3 XCapture"}, failure
                 assert descendants(p).keys() == new.keys() and all(screenshot(out)[0] for out in expected)
                 print(f"Sway recovery: {failure}; both active flurry sessions survived")
-                _, samples = swap(7, "xmatrix", new, {out: screenshot(out)[1] for out in expected})
+                after_reverse, samples = swap(7, "xmatrix", new, {out: screenshot(out)[1] for out in expected})
                 print(f"Sway reverse swap: OK 7, GLX to 2D, same PID, {samples} nonblank samples")
+
+                def xvfb_screens(snapshot):
+                    return {entry.args[entry.args.index("-screen") + 2] for entry in snapshot.values() if entry.name == "Xvfb"}
+
+                def count_distinct_frames(output, window=2.0):
+                    digests = set()
+                    end = time.monotonic() + window
+                    while time.monotonic() < end:
+                        nonblank, digest = screenshot(output)
+                        assert nonblank, f"blank {output} during FPS pacing measurement"
+                        digests.add(digest)
+                    return len(digests)
+
+                writer.sendall(b"FPS 8 2\n")
+                assert status.read() == "OK 8"
+                assert p.poll() is None and descendants(p).keys() == after_reverse.keys()
+                low_frames = count_distinct_frames("HEADLESS-1", window=2.0)
+                assert 2 <= low_frames <= 6, f"expected ~4 distinct frames at FPS 2 over 2s, got {low_frames}"
+                assert p.poll() is None and descendants(p).keys() == after_reverse.keys()
+                for cmd, err in ((b"FPS 9 0\n", "ERR 9 OutOfRange"), (b"FPS 10 61\n", "ERR 10 OutOfRange"),
+                                 (b"FPS 11 nope\n", "ERR 11 InvalidNumber")):
+                    writer.sendall(cmd)
+                    assert status.read() == err
+                    assert descendants(p).keys() == after_reverse.keys() and all(screenshot(out)[0] for out in expected)
+                writer.sendall(b"FPS 12 30\n")
+                assert status.read() == "OK 12"
+                assert p.poll() is None and descendants(p).keys() == after_reverse.keys()
+                high_frames = count_distinct_frames("HEADLESS-1", window=2.0)
+                assert high_frames >= max(10, low_frames * 2), (low_frames, high_frames)
+                assert descendants(p).keys() == after_reverse.keys()
+                print(f"Sway live FPS: OK 8/12, same PIDs (zero restart), {low_frames} frames @ 2 fps vs "
+                      f"{high_frames} frames @ 30 fps over 2s, invalid FPS rejected, zero blank frames")
+
+                assert xvfb_screens(after_reverse) == {"480x270x24", "270x480x24"}
+
+                def swap_scale(seq, scale, previous_children, wanted_screens):
+                    writer.sendall(f"SCALE {seq} {scale}\n".encode())
+                    scale_samples = 0
+                    while True:
+                        for out in expected:
+                            assert screenshot(out)[0], f"blank {out} during SCALE {scale}"
+                            scale_samples += 1
+                        seen_pids.update(descendants(p))
+                        reply = status.read(0)
+                        if reply is not None:
+                            assert reply == f"OK {seq}", reply
+                            break
+                        assert scale_samples < 1000, f"SCALE {scale} never acknowledged"
+                    new_children = descendants(p)
+                    seen_pids.update(new_children)
+                    assert p.poll() is None and previous_children.keys().isdisjoint(new_children)
+                    assert xvfb_screens(new_children) == wanted_screens, (xvfb_screens(new_children), wanted_screens)
+                    assert sum(entry.name == "xmatrix" for entry in new_children.values()) == 2
+                    new_xvfb = [pid for pid, entry in new_children.items() if entry.name == "Xvfb"]
+                    new_shared = frame_inodes(p.pid)
+                    assert len(new_shared) == 2 and new_shared == set().union(*(frame_inodes(pid) for pid in new_xvfb))
+                    assert new_shared <= frame_inodes(sway_pid)
+                    assert all(screenshot(out)[0] for out in expected)
+                    return new_children, scale_samples
+
+                scaled_half, samples = swap_scale(13, "0.5", after_reverse, {"320x180x24", "180x320x24"})
+                for cmd, err in ((b"SCALE 14 0.1\n", "ERR 14 OutOfRange"), (b"SCALE 15 1.5\n", "ERR 15 OutOfRange"),
+                                 (b"SCALE 16 nan\n", "ERR 16 InvalidNumber")):
+                    writer.sendall(cmd)
+                    assert status.read() == err
+                    assert descendants(p).keys() == scaled_half.keys() and all(screenshot(out)[0] for out in expected)
+
+                writer.sendall(b"SCALE 17 1.0\n")
+                def scale_replacement():
+                    snapshot = descendants(p)
+                    seen_pids.update(snapshot)
+                    return next((pid for pid, entry in snapshot.items() if pid not in scaled_half and entry.name == "Xvfb"), None)
+
+                os.kill(eventually(scale_replacement), signal.SIGTERM)
+                scale_fail = status.read()
+                assert scale_fail in {"ERR 17 XvfbExited", "ERR 17 XConnection", "ERR 17 XCapture"}, scale_fail
+                assert descendants(p).keys() == scaled_half.keys()
+                assert xvfb_screens(descendants(p)) == {"320x180x24", "180x320x24"}
+                assert all(screenshot(out)[0] for out in expected)
+
+                _, samples_full = swap_scale(18, "1.0", scaled_half, {"640x360x24", "360x640x24"})
+                print(f"Sway live SCALE: OK 13 (0.5 -> 320x180/180x320, {samples} nonblank samples), "
+                      f"recovery {scale_fail}, OK 18 (1.0 -> 640x360/360x640, {samples_full} nonblank samples), same PID")
                 p.terminate()
                 assert p.wait(5) == 0
             cleanup("Sway SIGTERM")
@@ -665,6 +757,108 @@ def run(exe):
                 assert p.wait(5) == 0
             cleanup("screensaver")
             print("screensaver: virtual Escape dismissed overlay, exit 0, no live children or private directories")
+
+            with wallpaper("--random-hack", "--cycle-seconds", "5", "--output", "HEADLESS-1") as (p, status):
+                assert status.read() == "READY"
+                first_children = descendants(p)
+                seen_pids.update(first_children)
+                first_hacks = [entry.name for entry in first_children.values()
+                               if entry.parent == p.pid and entry.name != "Xvfb"]
+                assert len(first_hacks) == 1 and first_hacks[0] in id_set, first_hacks
+                assert screenshot("HEADLESS-1")[0], f"blank initial --random-hack {first_hacks[0]}"
+                cycle_samples = 0
+                cycle_deadline = time.monotonic() + 18
+                second_hacks = None
+                while time.monotonic() < cycle_deadline:
+                    assert screenshot("HEADLESS-1")[0], "blank frame during --cycle-seconds auto-swap"
+                    cycle_samples += 1
+                    snap = descendants(p)
+                    seen_pids.update(snap)
+                    if first_children.keys().isdisjoint(snap):
+                        hacks = [entry.name for entry in snap.values()
+                                 if entry.parent == p.pid and entry.name != "Xvfb"]
+                        if len(hacks) == 1 and hacks[0] in id_set and hacks[0] != first_hacks[0]:
+                            second_hacks = hacks
+                            break
+                    time.sleep(.05)
+                assert second_hacks is not None, "auto-cycle did not swap to a distinct random hack"
+                assert p.poll() is None and screenshot("HEADLESS-1")[0]
+                p.terminate()
+                assert p.wait(5) == 0
+            cleanup("random-hack cycle")
+            print(f"Sway --random-hack --cycle-seconds 5: {first_hacks[0]} -> {second_hacks[0]}, "
+                  f"same PID, {cycle_samples} nonblank samples")
+
+            with wallpaper("--hack", "xmatrix", "--cycle-seconds", "5", "--output", "HEADLESS-1") as (p, status):
+                def initial_xvfb():
+                    snap = descendants(p)
+                    seen_pids.update(snap)
+                    return next((pid for pid, entry in snap.items() if entry.name == "Xvfb"), None)
+
+                first_xvfb = eventually(initial_xvfb, timeout=5)
+                os.kill(first_xvfb, signal.SIGTERM)
+                assert status.read(0) is None, "initial hack reached READY before simulated warmup failure"
+                assert status.read(timeout=15) == "READY"
+                fallback_children = descendants(p)
+                seen_pids.update(fallback_children)
+                fallback_hacks = [entry.name for entry in fallback_children.values()
+                                  if entry.parent == p.pid and entry.name != "Xvfb"]
+                assert len(fallback_hacks) == 1 and fallback_hacks[0] in id_set, fallback_hacks
+                assert fallback_hacks[0] != "xmatrix", "initial cycle failure did not fall back to a distinct hack"
+                assert p.poll() is None and screenshot("HEADLESS-1")[0]
+                p.terminate()
+                assert p.wait(5) == 0
+            cleanup("initial cycle fallback")
+            print(f"Sway initial cycle fallback: killed warming xmatrix Xvfb before READY -> fell back to {fallback_hacks[0]}, reached READY")
+
+            with wallpaper("--hack", "xmatrix", "--cycle-seconds", "5", "--output", "HEADLESS-1") as (p, status):
+                assert status.read() == "READY"
+                active_children = descendants(p)
+                seen_pids.update(active_children)
+                assert sum(entry.name == "xmatrix" for entry in active_children.values()) == 1
+                assert screenshot("HEADLESS-1")[0]
+
+                def cycle_candidate(excluded):
+                    snap = descendants(p)
+                    seen_pids.update(snap)
+                    return next((pid for pid, entry in snap.items()
+                                 if pid not in excluded and entry.name == "Xvfb"), None)
+
+                candidate1 = eventually(lambda: cycle_candidate(active_children), timeout=9)
+                kill_at = time.monotonic()
+                os.kill(candidate1, signal.SIGTERM)
+                eventually(lambda: task(candidate1) is None, timeout=2)
+                assert descendants(p).keys() == active_children.keys()
+
+                # (a) Active wallpaper and PIDs survive uninterrupted while (b) waiting for retry candidate.
+                excluded = set(active_children) | {candidate1}
+                active_digests = set()
+                candidate2 = None
+                retry_deadline = time.monotonic() + 6
+                while time.monotonic() < retry_deadline:
+                    nonblank, digest = screenshot("HEADLESS-1")
+                    assert nonblank, "blank frame after auto-cycle candidate failure"
+                    active_digests.add(digest)
+                    snap = descendants(p)
+                    seen_pids.update(snap)
+                    assert p.poll() is None and active_children.keys() <= snap.keys(), "active session disrupted during cycle recovery"
+                    candidate2 = next((pid for pid, entry in snap.items()
+                                       if pid not in excluded and entry.name == "Xvfb"), None)
+                    if candidate2 is not None:
+                        break
+                    time.sleep(.02)
+                retry_delay = time.monotonic() - kill_at
+                assert candidate2 is not None, "no retry candidate started after auto-cycle failure"
+                assert retry_delay >= 1.5, f"auto-cycle retried too soon ({retry_delay:.2f}s)"
+                assert len(active_digests) >= 2, f"active wallpaper stopped animating during retry delay ({len(active_digests)} digests)"
+
+                # (c) SIGTERM while the retry candidate is warming leaves zero leaked children or dirs.
+                seen_pids.update(descendants(p))
+                p.terminate()
+                assert p.wait(5) == 0
+            cleanup("auto-cycle candidate failure and SIGTERM during warmup")
+            print(f"Sway auto-cycle recovery: killed candidate Xvfb, active xmatrix survived ({len(active_digests)} live frames), "
+                  f"retry candidate started after {retry_delay:.2f}s, SIGTERM during warmup exited 0 cleanly")
 
             scales = {"HEADLESS-1": 1.25, "HEADLESS-2": 1.5}
             for output, factor in scales.items():

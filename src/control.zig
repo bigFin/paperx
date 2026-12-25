@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 const std = @import("std");
 const catalog = @import("catalog.zig");
-const decimal = @import("cli.zig").decimal;
+const cli = @import("cli.zig");
 pub const limit = 4096;
+
+pub const Command = union(enum) {
+    hack: *const catalog.Hack,
+    fps: u8,
+    scale: f64,
+};
 
 pub const Line = struct {
     text: []const u8,
@@ -14,21 +20,34 @@ pub const Line = struct {
         const seq = tok.next() orelse return null;
         if (l.overflow and tok.index == l.text.len) return null;
         const unsigned = if (seq[0] == '+' or seq[0] == '-') seq[1..] else seq;
-        return if (decimal(unsigned)) seq else null;
+        return if (cli.decimal(unsigned)) seq else null;
     }
 
-    pub fn parse(l: Line) !*const catalog.Hack {
+    pub fn parse(l: Line) !Command {
         if (l.overflow or l.text.len > limit) return error.LineTooLong;
         const text = if (std.mem.endsWith(u8, l.text, "\r")) l.text[0 .. l.text.len - 1] else l.text;
         if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
         for (text) |ch| if ((ch < 32 and ch != '\t') or ch == 127) return error.InvalidCharacter;
         if (l.sequence() == null) return error.InvalidSequence;
         var tok = std.mem.tokenizeAny(u8, text, " \t");
-        if (!std.mem.eql(u8, tok.next().?, "HACK")) return error.UnknownCommand;
+        const cmd = tok.next().?;
         _ = tok.next();
-        const id = tok.next() orelse return error.MissingHack;
-        if (tok.next() != null) return error.ExtraArguments;
-        return catalog.find(id) orelse error.UnknownHack;
+        if (std.mem.eql(u8, cmd, "HACK")) {
+            const id = tok.next() orelse return error.MissingHack;
+            if (tok.next() != null) return error.ExtraArguments;
+            return .{ .hack = catalog.find(id) orelse return error.UnknownHack };
+        }
+        if (std.mem.eql(u8, cmd, "FPS")) {
+            const val = tok.next() orelse return error.MissingFps;
+            if (tok.next() != null) return error.ExtraArguments;
+            return .{ .fps = try cli.parseFps(val) };
+        }
+        if (std.mem.eql(u8, cmd, "SCALE")) {
+            const val = tok.next() orelse return error.MissingScale;
+            if (tok.next() != null) return error.ExtraArguments;
+            return .{ .scale = try cli.parseScale(val) };
+        }
+        return error.UnknownCommand;
     }
 };
 
@@ -52,11 +71,41 @@ pub const Reader = struct {
 test "live command checks catalog, arity, controls and sequences" {
     const line: Line = .{ .text = "HACK -001 glmatrix\r" };
     try std.testing.expectEqualStrings("-001", line.sequence().?);
-    try std.testing.expectEqualStrings("glmatrix", (try line.parse()).id);
+    try std.testing.expectEqualStrings("glmatrix", (try line.parse()).hack.id);
     try std.testing.expectError(error.UnknownHack, (Line{ .text = "HACK 2 ../bsod" }).parse());
     try std.testing.expectError(error.ExtraArguments, (Line{ .text = "HACK 1 bsod --root" }).parse());
     try std.testing.expectError(error.InvalidSequence, (Line{ .text = "HACK + bsod" }).parse());
     try std.testing.expectError(error.InvalidCharacter, (Line{ .text = "HACK 1\r bsod" }).parse());
+    try std.testing.expectError(error.InvalidUtf8, (Line{ .text = "HACK 1 \xff" }).parse());
+    try std.testing.expectError(error.UnknownCommand, (Line{ .text = "NOPE 1 foo" }).parse());
+}
+
+test "live FPS and SCALE commands validate ranges, arity, sequences, and control chars" {
+    try std.testing.expectEqual(@as(u8, 1), (try (Line{ .text = "FPS 1 1" }).parse()).fps);
+    try std.testing.expectEqual(@as(u8, 60), (try (Line{ .text = "FPS +42 60\r" }).parse()).fps);
+    try std.testing.expectError(error.MissingFps, (Line{ .text = "FPS 1" }).parse());
+    try std.testing.expectError(error.ExtraArguments, (Line{ .text = "FPS 1 30 extra" }).parse());
+    try std.testing.expectError(error.OutOfRange, (Line{ .text = "FPS 1 0" }).parse());
+    try std.testing.expectError(error.OutOfRange, (Line{ .text = "FPS 1 61" }).parse());
+    try std.testing.expectError(error.OutOfRange, (Line{ .text = "FPS 1 300" }).parse());
+    try std.testing.expectError(error.InvalidNumber, (Line{ .text = "FPS 1 -5" }).parse());
+    try std.testing.expectError(error.InvalidNumber, (Line{ .text = "FPS 1 12.5" }).parse());
+    try std.testing.expectError(error.InvalidSequence, (Line{ .text = "FPS abc 30" }).parse());
+    try std.testing.expectError(error.InvalidCharacter, (Line{ .text = "FPS 1 30\x00" }).parse());
+
+    try std.testing.expectEqual(@as(f64, 0.25), (try (Line{ .text = "SCALE 2 0.25" }).parse()).scale);
+    try std.testing.expectEqual(@as(f64, 0.75), (try (Line{ .text = "SCALE -3 0.75\r" }).parse()).scale);
+    try std.testing.expectEqual(@as(f64, 1.0), (try (Line{ .text = "SCALE 4 1.0" }).parse()).scale);
+    try std.testing.expectEqual(@as(f64, 1.0), (try (Line{ .text = "SCALE 5 1" }).parse()).scale);
+    try std.testing.expectError(error.MissingScale, (Line{ .text = "SCALE 1" }).parse());
+    try std.testing.expectError(error.ExtraArguments, (Line{ .text = "SCALE 1 0.5 extra" }).parse());
+    try std.testing.expectError(error.OutOfRange, (Line{ .text = "SCALE 1 0.24" }).parse());
+    try std.testing.expectError(error.OutOfRange, (Line{ .text = "SCALE 1 1.01" }).parse());
+    try std.testing.expectError(error.InvalidNumber, (Line{ .text = "SCALE 1 nan" }).parse());
+    try std.testing.expectError(error.InvalidNumber, (Line{ .text = "SCALE 1 1e0" }).parse());
+    try std.testing.expectError(error.InvalidNumber, (Line{ .text = "SCALE 1 -0.5" }).parse());
+    try std.testing.expectError(error.InvalidSequence, (Line{ .text = "SCALE - 0.5" }).parse());
+    try std.testing.expectError(error.InvalidUtf8, (Line{ .text = "SCALE 1 \xfe" }).parse());
 }
 
 test "live command drains oversized lines and preserves the next command" {
@@ -66,5 +115,11 @@ test "live command drains oversized lines and preserves the next command" {
     try std.testing.expectEqualStrings("1", line.sequence().?);
     try std.testing.expectError(error.LineTooLong, line.parse());
     for ("HACK 2 xmatrix") |b| try std.testing.expect(reader.push(b) == null);
-    try std.testing.expectEqualStrings("xmatrix", (try reader.push('\n').?.parse()).id);
+    try std.testing.expectEqualStrings("xmatrix", (try reader.push('\n').?.parse()).hack.id);
+    for ("FPS 3 " ++ "9" ** (limit * 2)) |b| try std.testing.expect(reader.push(b) == null);
+    const fps_line = reader.push('\n').?;
+    try std.testing.expectEqualStrings("3", fps_line.sequence().?);
+    try std.testing.expectError(error.LineTooLong, fps_line.parse());
+    for ("SCALE 4 0.5") |b| try std.testing.expect(reader.push(b) == null);
+    try std.testing.expectEqual(@as(f64, 0.5), (try reader.push('\n').?.parse()).scale);
 }

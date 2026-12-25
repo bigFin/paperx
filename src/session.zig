@@ -9,6 +9,10 @@ const shm = @import("shm.zig");
 const c = os.c;
 pub const warm_ms = 7000;
 
+pub fn frameInterval(fps: u8) i64 {
+    return @divFloor(999 + @as(i64, fps), @as(i64, fps));
+}
+
 pub fn sooner(deadline: *?i64, time: i64) void {
     deadline.* = if (deadline.*) |old| @min(old, time) else time;
 }
@@ -107,7 +111,7 @@ pub const Session = struct {
         if (x.request != null) return x.finish(s.memory);
         if (free != null and os.now() >= s.due) {
             try x.start(s.memory, free.?);
-            s.due = os.now() + @divFloor(999 + @as(i64, fps), @as(i64, fps));
+            s.due = os.now() + frameInterval(fps);
         }
         return null;
     }

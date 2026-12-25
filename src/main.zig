@@ -44,6 +44,7 @@ test {
     _ = @import("catalog.zig");
     _ = @import("cli.zig");
     _ = @import("control.zig");
+    _ = @import("live.zig");
     _ = @import("shm.zig");
     _ = @import("session.zig");
     _ = @import("supervisor.zig");

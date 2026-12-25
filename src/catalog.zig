@@ -27,6 +27,22 @@ pub fn find(id: []const u8) ?*const Hack {
     return null;
 }
 
+pub fn random(exclude: ?*const Hack) *const Hack {
+    comptime std.debug.assert(all.len > 0);
+    if (exclude) |current| {
+        if (all.len > 1) {
+            const pick = std.crypto.random.uintLessThan(usize, all.len - 1);
+            var seen: usize = 0;
+            for (all) |*h| {
+                if (h == current) continue;
+                if (seen == pick) return h;
+                seen += 1;
+            }
+        }
+    }
+    return &all[std.crypto.random.uintLessThan(usize, all.len)];
+}
+
 test "generated catalog is sorted, safe, complete, and excludes utilities" {
     var prev: []const u8 = "";
     for (all) |*hack| {
@@ -42,4 +58,14 @@ test "generated catalog is sorted, safe, complete, and excludes utilities" {
     for ([_][]const u8{ "../xmatrix", "Xmatrix", "-xmatrix", "vidwhacker", "webcollage", "xscreensaver-gfx" }) |id| try std.testing.expect(find(id) == null);
     try std.testing.expect(find("glmatrix").?.gl);
     try std.testing.expect(!find("xmatrix").?.gl);
+}
+
+test "random hack selection returns catalog entries and avoids excluded hack" {
+    const first = random(null);
+    try std.testing.expect(find(first.id) == first);
+    for (0..32) |_| {
+        const next = random(first);
+        try std.testing.expect(find(next.id) == next);
+        try std.testing.expect(next != first);
+    }
 }

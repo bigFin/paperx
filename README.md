@@ -9,6 +9,7 @@ available since 5.9).
 nix build . -L
 ./result/bin/paperx --list-hacks
 ./result/bin/paperx --hack xmatrix --output DP-1
+./result/bin/paperx --random-hack --cycle-seconds 60
 ./result/bin/paperx --screensaver --dismiss-on-input --hack flurry
 ./result/bin/paperx --export-still-png still.png --hack bsod
 ./result/bin/paperx --preview-live --hack glmatrix --frames 6 > preview.rgba
@@ -16,7 +17,11 @@ nix build . -L
   | ffmpeg -f rawvideo -pixel_format rgba -video_size 1920x1080 -framerate 30 -i - -pix_fmt yuv420p export.mp4
 ```
 
-`glmatrix` is the default hack. Wallpaper renders at up to 30 fps and 75% of
+`glmatrix` is the default hack, or pass `--random-hack` to pick a random entry
+from the immutable catalog (mutually exclusive with `--hack`). In wallpaper or
+screensaver mode, `--cycle-seconds N` (`5` to `86400`, mutually exclusive with
+`--live-control`) automatically warm-swaps to a new distinct random hack every
+`N` seconds without blank frames. Wallpaper renders at up to 30 fps and 75% of
 the output's pixel size by default. It uses the preferred fractional scale
 when available, otherwise the output's integer scale, and waits for compositor
 frame callbacks before requesting another frame. With no `--output`, each
@@ -54,8 +59,16 @@ MIT-SHM, it copies `GetImage` bytes into the same presentation buffers instead.
 
 Use `--status-fd FD` (FD must be at least 3) for `READY` after the first
 Wayland commits, or `WAITING_FOR_OUTPUT` when no output matches. With
-`--live-control`, send `HACK <seq> <id>\n` on stdin. The replacement must have a
-usable frame for each selected output before it replaces the current hack.
+`--live-control`, send newline-delimited commands on stdin:
+
+- `HACK <seq> <id>` swaps to another catalog hack after every selected output
+  has a usable replacement frame.
+- `FPS <seq> <1..60>` updates frame pacing immediately with no Xvfb or hack
+  restart.
+- `SCALE <seq> <0.25..1.0>` performs a transactional warm-swap to the new
+  render scale, keeping the old wallpaper visible until new scaled frames are
+  ready on every selected output.
+
 The status stream replies `OK <seq>\n` or `ERR <seq> <reason>\n`. Closing or
 half-closing stdin gives the engine up to two seconds to finish pending replies.
 
