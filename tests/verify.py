@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import contextlib
 import ctypes
+import errno
 from array import array
+from collections import Counter
 from dataclasses import dataclass
 import fcntl
 from hashlib import sha256
@@ -94,6 +96,25 @@ def frame_inodes(pid):
             if os.readlink(fd) == "/memfd:paperx-frames (deleted)":
                 inodes.add(fd.stat().st_ino)
     return inodes
+
+
+def buffer_commits(trace):
+    attached = set()
+    counts = Counter()
+    for line in trace.splitlines():
+        match = re.search(rb"-> wl_surface[@#](\d+)\.(attach|commit)\((.*)\)$", line)
+        if not match:
+            continue
+        surface, method, args = match.groups()
+        if method == b"attach":
+            if args.startswith((b"wl_buffer@", b"wl_buffer#")):
+                attached.add(surface)
+            else:
+                attached.discard(surface)
+        elif surface in attached:
+            counts[int(surface)] += 1
+            attached.remove(surface)
+    return counts
 
 
 @contextlib.contextmanager
@@ -381,17 +402,49 @@ def run(exe):
             print(f"render frames: {label}, {10 * frame_bytes} opaque nonblank bytes over {span:.2f}s, exit 0, no leaks")
 
         for mode, hack in (("closed pipe", "xmatrix"), ("SIGPIPE", "xmatrix"), ("SIGTERM", "phosphor")):
-            with process(exe, "--render-frames", "640x360", "--hack", hack, "--raw-rgba", "--fps", "30",
-                         "--frames", "100000", env=clean, stdout=sp.PIPE) as p:
-                tracked = {}
-                for _ in range(30 if hack == "phosphor" else 1):
-                    read_exact(p.stdout, frame_bytes)
-                    tracked.update(descendants(p))
+            with contextlib.ExitStack() as resources, process(
+                exe, "--render-frames", "640x360", "--hack", hack, "--raw-rgba", "--fps", "30",
+                "--frames", "100000", env=clean, stdout=sp.PIPE,
+            ) as p:
+                read_exact(p.stdout, frame_bytes)
+                tracked = descendants(p)
                 assert {entry.name for entry in tracked.values()} >= {"Xvfb", hack}
-                if hack == "phosphor":
-                    assert any(entry.parent in tracked and tracked[entry.parent].name == hack
-                               for entry in tracked.values()), "did not observe phosphor text helper"
                 seen_pids.update(tracked)
+                if hack == "phosphor":
+                    # The default date helper can exit between frame samples.
+                    # A real helper on its next launch reads this test-owned
+                    # FIFO instead. Keep the writer open without sending data
+                    # so the helper is still alive when we terminate paperx.
+                    fifo = root / "phosphor-text"
+                    os.mkfifo(fifo, mode=0o600)
+                    (next((root / "private").iterdir()) / "home" / ".xscreensaver").write_text(
+                        f"textMode: file\ntextFile: {fifo}\n"
+                    )
+                    deadline = time.monotonic() + 30
+                    while True:
+                        assert time.monotonic() < deadline, "phosphor text helper did not open the FIFO"
+                        read_exact(p.stdout, frame_bytes)
+                        try:
+                            writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                        except OSError as err:
+                            if err.errno == errno.ENXIO:  # No reader yet.
+                                continue
+                            raise
+                        resources.callback(os.close, writer)
+                        break
+                    live = descendants(p)
+                    seen_pids.update(live)
+
+                    def from_phosphor(entry):
+                        # Upstream launches the helper through a shell.
+                        while entry.parent in live:
+                            entry = live[entry.parent]
+                            if entry.name == "phosphor" and entry.parent == p.pid:
+                                return True
+                        return False
+
+                    assert any(any(Path(arg).name == "xscreensaver-text" for arg in entry.args)
+                               and from_phosphor(entry) for entry in live.values()), "did not observe live phosphor text helper"
                 # Leave unread bytes in the pipe to exercise a blocked writer.
                 assert select.select([p.stdout], [], [], 3)[0], "next frame didn't begin"
                 if mode == "closed pipe":
@@ -476,7 +529,7 @@ def run(exe):
             assert not any(screenshot(out)[0] for out in expected), "compositor baseline is not black"
 
             @contextlib.contextmanager
-            def wallpaper(*flags, stdin=None, fill_status=False):
+            def wallpaper(*flags, stdin=None, fill_status=False, trace=None):
                 read, write = os.pipe()
                 with contextlib.ExitStack() as stack:
                     stack.callback(os.close, read)
@@ -484,8 +537,10 @@ def run(exe):
                         if fill_status:
                             duplicate = os.dup(write)
                             stack.callback(os.close, duplicate)
+                        stderr = None if trace is None else stack.enter_context(trace.open("wb"))
+                        env = display_env if trace is None else {**display_env, "WAYLAND_DEBUG": "client"}
                         p = stack.enter_context(process(exe, *flags, "--status-fd", str(write), pass_fds=(write,),
-                                                        env=display_env, stdin=stdin))
+                                                        env=env, stdin=stdin, stderr=stderr))
                     finally:
                         os.close(write)
                     if fill_status:
@@ -495,7 +550,8 @@ def run(exe):
                     yield p, Status(read)
 
             reader, writer = socket.socketpair()
-            with reader, writer, wallpaper("--hack", "xmatrix", "--live-control", stdin=reader) as (p, status):
+            fps_trace = root / "fps-client.trace"
+            with reader, writer, wallpaper("--hack", "xmatrix", "--live-control", stdin=reader, trace=fps_trace) as (p, status):
                 assert status.read() == "READY"
                 old = descendants(p)
                 seen_pids.update(old)
@@ -554,20 +610,29 @@ def run(exe):
                 def xvfb_screens(snapshot):
                     return {entry.args[entry.args.index("-screen") + 2] for entry in snapshot.values() if entry.name == "Xvfb"}
 
-                def count_distinct_frames(output, window=2.0):
+                def measure_pacing(output, window=2.0):
+                    # Count this client's buffer commits, not distinct XMatrix
+                    # images. The hack can repaint slower than PaperX captures.
+                    start = fps_trace.stat().st_size
                     digests = set()
                     end = time.monotonic() + window
                     while time.monotonic() < end:
                         nonblank, digest = screenshot(output)
                         assert nonblank, f"blank {output} during FPS pacing measurement"
                         digests.add(digest)
-                    return len(digests)
+                    stop = fps_trace.stat().st_size
+                    with fps_trace.open("rb") as stream:
+                        stream.seek(start)
+                        counts = buffer_commits(stream.read(stop - start))
+                    assert len(digests) >= 2, f"{output} did not animate during FPS measurement"
+                    assert len(counts) == len(expected), f"missing buffer commits: {counts}"
+                    return counts, len(digests)
 
                 writer.sendall(b"FPS 8 2\n")
                 assert status.read() == "OK 8"
                 assert p.poll() is None and descendants(p).keys() == after_reverse.keys()
-                low_frames = count_distinct_frames("HEADLESS-1", window=2.0)
-                assert 2 <= low_frames <= 6, f"expected ~4 distinct frames at FPS 2 over 2s, got {low_frames}"
+                low_commits, low_images = measure_pacing("HEADLESS-1")
+                assert all(2 <= n <= 6 for n in low_commits.values()), f"expected ~4 commits/output at FPS 2: {low_commits}"
                 assert p.poll() is None and descendants(p).keys() == after_reverse.keys()
                 for cmd, err in ((b"FPS 9 0\n", "ERR 9 OutOfRange"), (b"FPS 10 61\n", "ERR 10 OutOfRange"),
                                  (b"FPS 11 nope\n", "ERR 11 InvalidNumber")):
@@ -577,11 +642,13 @@ def run(exe):
                 writer.sendall(b"FPS 12 30\n")
                 assert status.read() == "OK 12"
                 assert p.poll() is None and descendants(p).keys() == after_reverse.keys()
-                high_frames = count_distinct_frames("HEADLESS-1", window=2.0)
-                assert high_frames >= max(10, low_frames * 2), (low_frames, high_frames)
+                high_commits, high_images = measure_pacing("HEADLESS-1")
+                assert high_commits.keys() == low_commits.keys(), (low_commits, high_commits)
+                assert all(high_commits[s] >= max(10, low * 2) for s, low in low_commits.items()), (low_commits, high_commits)
                 assert descendants(p).keys() == after_reverse.keys()
-                print(f"Sway live FPS: OK 8/12, same PIDs (zero restart), {low_frames} frames @ 2 fps vs "
-                      f"{high_frames} frames @ 30 fps over 2s, invalid FPS rejected, zero blank frames")
+                print(f"Sway live FPS: OK 8/12, same PIDs, per-surface commits over 2s: "
+                      f"{dict(low_commits)} @ 2 fps vs {dict(high_commits)} @ 30 fps; "
+                      f"{low_images}/{high_images} distinct sampled images, invalid FPS rejected, no blank samples")
 
                 assert xvfb_screens(after_reverse) == {"480x270x24", "270x480x24"}
 
@@ -813,13 +880,18 @@ def run(exe):
             cleanup("screensaver")
             print("screensaver: virtual Escape dismissed overlay, exit 0, no live children or private directories")
 
-            with wallpaper("--random-hack", "--cycle-seconds", "5", "--output", "HEADLESS-1") as (p, status):
+            # Exercise random startup and replacement without relying on every
+            # upstream hack to stay lit during its own fades or scene changes.
+            cycle_allowed = {"xmatrix", "glmatrix", "flurry"}
+            cycle_excluded = ",".join(sorted(id_set - cycle_allowed))
+            with wallpaper("--random-hack", "--exclude-hacks", cycle_excluded,
+                           "--cycle-seconds", "5", "--output", "HEADLESS-1") as (p, status):
                 assert status.read() == "READY"
                 first_children = descendants(p)
                 seen_pids.update(first_children)
                 first_hacks = [entry.name for entry in first_children.values()
                                if entry.parent == p.pid and entry.name != "Xvfb"]
-                assert len(first_hacks) == 1 and first_hacks[0] in id_set, first_hacks
+                assert len(first_hacks) == 1 and first_hacks[0] in cycle_allowed, first_hacks
                 assert screenshot("HEADLESS-1")[0], f"blank initial --random-hack {first_hacks[0]}"
                 cycle_samples = 0
                 cycle_deadline = time.monotonic() + 18
@@ -832,12 +904,13 @@ def run(exe):
                     if first_children.keys().isdisjoint(snap):
                         hacks = [entry.name for entry in snap.values()
                                  if entry.parent == p.pid and entry.name != "Xvfb"]
-                        if len(hacks) == 1 and hacks[0] in id_set and hacks[0] != first_hacks[0]:
+                        if len(hacks) == 1 and hacks[0] in cycle_allowed and hacks[0] != first_hacks[0]:
                             second_hacks = hacks
                             break
                     time.sleep(.05)
                 assert second_hacks is not None, "auto-cycle did not swap to a distinct random hack"
-                assert p.poll() is None and screenshot("HEADLESS-1")[0]
+                assert p.poll() is None, f"PaperX exited after {first_hacks[0]} -> {second_hacks[0]}"
+                assert screenshot("HEADLESS-1")[0], f"blank after {first_hacks[0]} -> {second_hacks[0]}"
                 p.terminate()
                 assert p.wait(5) == 0
             cleanup("random-hack cycle")
