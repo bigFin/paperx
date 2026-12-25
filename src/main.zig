@@ -50,6 +50,9 @@ test {
     _ = @import("catalog.zig");
     _ = @import("cli.zig");
     _ = @import("control.zig");
+    _ = @import("fx.zig");
+    _ = @import("pipewire_app.zig");
+    _ = @import("audio.zig");
     _ = @import("live.zig");
     _ = @import("shm.zig");
     _ = @import("session.zig");

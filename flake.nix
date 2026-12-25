@@ -23,8 +23,8 @@
       env = zig2nix.outputs.zig-env.${system} {zig = zig2nix.outputs.packages.${system}.zig-0_15_2;};
       pkgs = env.pkgs;
       format = alejandra.defaultPackage.${system};
-      zigDeps = with pkgs; [wayland-protocols wayland-scanner pkg-config];
-      libs = with pkgs; [wayland libxcb libpng];
+      zigDeps = with pkgs; [wayland-protocols wayland-scanner pkg-config pipewire.dev];
+      libs = with pkgs; [wayland libxcb libpng utf8proc];
       # Text renderers such as phosphor use this upstream helper in its local
       # date mode. Don't expose the full upstream directory or ambient PATH.
       helpers = pkgs.runCommand "paperx-helpers" {} ''
@@ -46,6 +46,7 @@
           nativeBuildInputs = zigDeps ++ [pkgs.python3];
           buildInputs = libs;
           zigWrapperLibs = libs;
+          disallowedRequisites = [pkgs.pipewire.dev pkgs.pipewire.out];
           zigPreferMusl = false;
           postInstall = ''
             install -Dm644 ${./LICENSE} "$out/share/licenses/paperx/LICENSE"
@@ -56,7 +57,7 @@
       packages.default = package;
       devShells.default = env.mkShell (paperEnv
         // {
-          nativeBuildInputs = zigDeps ++ libs ++ (with pkgs; [sway-unwrapped grim wtype xauth xdpyinfo (python3.withPackages (p: [p.pillow]))]) ++ [format];
+          nativeBuildInputs = zigDeps ++ libs ++ (with pkgs; [sway-unwrapped grim wtype xauth xdpyinfo pipewire wireplumber dbus stdenv.cc binutils (python3.withPackages (p: [p.pillow]))]) ++ [format];
           shellHook = ''
             export ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-cache/global-${builtins.substring 0 12 (builtins.hashString "sha256" package.postConfigure)}"
             mkdir -p "$ZIG_GLOBAL_CACHE_DIR"

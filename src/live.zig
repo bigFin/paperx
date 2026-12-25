@@ -8,6 +8,8 @@ const os = @import("os.zig");
 const c = os.c;
 const a = os.alloc;
 const beat_clock = @import("beat_clock.zig");
+const fx = @import("fx.zig");
+const audio = @import("audio.zig");
 const catalog = @import("catalog.zig");
 const shm = @import("shm.zig");
 const control = @import("control.zig");
@@ -216,6 +218,7 @@ const Render = struct {
     busy: [2]bool = @splat(false),
     presented: ?u1 = null,
     preserved: PreservedFrame = .{},
+    effects: fx.Processor = .{},
 
     fn create(size: shm.Size, hack: *const catalog.Hack, way_shm: *wl.Shm) !*Render {
         const r = try a.create(Render);
@@ -263,6 +266,7 @@ const Render = struct {
     };
 
     fn deinit(r: *Render) void {
+        r.effects.deinit(a);
         r.preserved.deinit(a);
         for (r.buffers) |b| if (b) |buf| buf.destroy();
         r.session.deinit();
@@ -435,7 +439,16 @@ const Output = struct {
         };
     }
 
-    fn promote(o: *Output, crossfade: bool, transition_ms: u16) !void {
+    fn presentFrame(o: *Output, r: *Render, slot: u1, app: *const App, fade_ns: u64) !void {
+        // The captured slot remains the Wayland buffer. Process the incoming
+        // side only: the fade snapshot already contains the last visible FX.
+        if (app.effects.enabled()) try r.effects.apply(a, r.session.memory.frame(slot), r.session.memory.size, app.effects, app.energy());
+        if (o.transition != null) o.applyTransition(r, slot, fade_ns);
+        try o.present(r, slot);
+    }
+
+    fn promote(o: *Output, crossfade: bool, app: *const App) !void {
+        const transition_ms = app.transition_ms;
         const r = o.warm.?;
         const slot = r.session.first.?;
         const new_size = r.session.memory.size;
@@ -456,8 +469,7 @@ const Output = struct {
         }
         o.clearTransition();
         o.transition = next_transition;
-        o.applyTransition(r, slot, 0);
-        o.present(r, slot) catch |err| {
+        o.presentFrame(r, slot, app, 0) catch |err| {
             o.clearTransition();
             return err;
         };
@@ -628,6 +640,9 @@ const App = struct {
     fps: u8,
     scale: f64,
     transition_ms: u16,
+    effects: fx.Settings,
+    beat_epoch: u64 = 0,
+    audio_input: audio.Input = .{},
     swap: ?Swap = null,
     cycle_at: ?i64 = null,
     beat_receiver: ?beat_clock.Receiver = null,
@@ -694,6 +709,7 @@ const App = struct {
     fn shmFormat(_: *wl.Shm, _: wl.Shm.Event, _: *App) void {}
 
     fn deinit(app: *App) void {
+        app.audio_input.deinit();
         if (app.beat_receiver) |r| r.deinit();
         for (app.outputs.items) |o| o.destroy();
         for (app.seats.items) |s| s.deinit();
@@ -707,7 +723,13 @@ const App = struct {
         if (app.way_shm) |p| p.destroy();
     }
 
-    fn outputSelected(app: App, o: Output) bool {
+    fn energy(app: *const App) f32 {
+        if (app.opts.test_beat) return fx.testBeat(@as(f64, @floatFromInt(os.boottimeNs() -| app.beat_epoch)) / std.time.ns_per_s);
+        if (app.beat_receiver) |*rx| return fx.clockBeat(rx, os.boottimeNs());
+        return if (app.opts.audio) app.audio_input.energy() else 0;
+    }
+
+    fn outputSelected(app: *const App, o: Output) bool {
         if (!o.known) return false;
         const name = app.opts.output orelse return true;
         return std.mem.eql(u8, name, o.name orelse return false);
@@ -788,7 +810,7 @@ const App = struct {
         }
         if (try o.warm.?.session.warm(app.fps)) {
             try o.warm.?.session.server.check();
-            if (!forced) try o.promote(false, 0);
+            if (!forced) try o.promote(false, app);
         }
     }
 
@@ -816,7 +838,7 @@ const App = struct {
             break;
         };
         if (app.beat_receiver) |*rx| {
-            const armed = any_selected and app.ready == true;
+            const armed = app.opts.cycle_bars != null and any_selected and app.ready == true;
             if (try rx.pollCycle(&app.beat_cycler, armed, app.swap != null)) {
                 if (app.swap == null) {
                     if (app.opts.filter.random(app.current)) |next| {
@@ -885,8 +907,7 @@ const App = struct {
                     );
                     if (result) |slot| {
                         if (slot) |s| {
-                            if (o.transition != null) o.applyTransition(r, s, os.boottimeNs());
-                            try o.present(r, s);
+                            try o.presentFrame(r, s, app, if (o.transition != null) os.boottimeNs() else 0);
                         }
                     } else |err| {
                         // Keep the Wayland buffers and their memfd, but tear
@@ -931,7 +952,7 @@ const App = struct {
                 try app.fail(error.NoOutput);
             } else if (warmed == selected) {
                 // Present every replacement before destroying any old buffer.
-                for (app.outputs.items) |o| if (app.outputSelected(o.*)) try o.promote(s.crossfade, app.transition_ms);
+                for (app.outputs.items) |o| if (app.outputSelected(o.*)) try o.promote(s.crossfade, app);
                 app.current = s.hack;
                 app.scale = s.scale;
                 app.swap = null;
@@ -1014,6 +1035,10 @@ const App = struct {
                         app.setTransitionMs(ms);
                         try app.status.reply(seq, {});
                     },
+                    .fx => |settings| {
+                        app.effects = settings.applied(app.effects);
+                        try app.status.reply(seq, {});
+                    },
                 }
                 return;
             } else |err| {
@@ -1053,7 +1078,7 @@ const App = struct {
             session.sooner(&deadline, when);
         }
         if (app.beat_receiver) |*rx| {
-            if (try rx.nextDeadlineMs(app.beat_cycler, app.ready == true, app.swap != null, os.now())) |when| {
+            if (try rx.nextDeadlineMs(app.beat_cycler, app.opts.cycle_bars != null and app.ready == true, app.swap != null, os.now())) |when| {
                 session.sooner(&deadline, when);
             }
         }
@@ -1117,6 +1142,8 @@ pub fn run(opts: Options) !void {
         .fps = opts.fps,
         .scale = opts.scale,
         .transition_ms = opts.transition_ms,
+        .effects = opts.fx,
+        .beat_epoch = if (opts.test_beat) os.boottimeNs() else 0,
         .beat_receiver = beat_receiver,
         .beat_cycler = beat_clock.Cycler.init(opts.cycle_bars orelse 1),
         .status = .{ .fd = opts.status },
@@ -1127,6 +1154,7 @@ pub fn run(opts: Options) !void {
     if (display.roundtrip() != .SUCCESS or app.registry_error) return error.WaylandRegistry;
     if (app.compositor == null or app.shell == null or app.way_shm == null or app.viewporter == null) return error.MissingWaylandGlobals;
     if (display.roundtrip() != .SUCCESS) return error.WaylandRegistry;
+    if (opts.audio) try app.audio_input.start(if (opts.audio_app != null) .app else if (opts.audio_source == .mic) .mic else .sink, opts.audio_app orelse "");
     while (!os.stopping() and !app.dismissed) {
         supervisor.collect();
         if (os.stopping()) break;

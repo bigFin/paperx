@@ -27,7 +27,17 @@ pub fn build(b: *std.Build) void {
     const root = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     root.addImport("catalog_gen", b.createModule(.{ .root_source_file = catalog }));
     root.addImport("wayland", b.createModule(.{ .root_source_file = scanner.result }));
-    for ([_][]const u8{ "wayland-client", "xcb", "xcb-shm", "png" }) |lib| root.linkSystemLibrary(lib, .{});
+    for ([_][]const u8{ "wayland-client", "xcb", "xcb-shm", "png", "utf8proc" }) |lib| root.linkSystemLibrary(lib, .{});
+    // Headers only. The optional capture worker loads PipeWire at runtime.
+    var includes = std.mem.tokenizeAny(u8, b.run(&.{ "pkg-config", "--cflags-only-I", "libpipewire-0.3" }), " \r\n\t");
+    var c_flags: std.ArrayList([]const u8) = .empty;
+    while (includes.next()) |flag| {
+        if (!std.mem.startsWith(u8, flag, "-I")) continue;
+        const path = flag[2..];
+        root.addSystemIncludePath(.{ .cwd_relative = path });
+        c_flags.append(b.allocator, b.fmt("-ffile-prefix-map={s}=/usr/include/{s}", .{ path, std.fs.path.basename(path) })) catch @panic("out of memory");
+    }
+    root.addCSourceFile(.{ .file = b.path("src/pipewire_capture.c"), .flags = c_flags.items });
     const exe = b.addExecutable(.{ .name = "paperx", .root_module = root });
     b.installArtifact(exe);
     const tests = b.addTest(.{ .root_module = root });

@@ -3,12 +3,15 @@ const std = @import("std");
 const beat_clock = @import("beat_clock.zig");
 const catalog = @import("catalog.zig");
 const shm = @import("shm.zig");
+const fx = @import("fx.zig");
+const pipewire_app = @import("pipewire_app.zig");
+pub const AudioSource = enum { sink, mic };
 
 pub const usage =
     \\paperx --list-hacks
     \\paperx --list-hacks-json [--category all|2d|gl]
     \\paperx [--hack ID | --random-hack] [--category all|2d|gl] [--exclude-hacks ID[,ID...]]
-    \\       [--cycle-seconds 5..86400 | --beat-clock [PORT] --cycle-bars 1..64]
+    \\       [--cycle-seconds 5..86400 | --beat-clock [PORT] [--cycle-bars 1..64]]
     \\       [--transition-ms 0..2000] [--fps 1..60] [--render-scale 0.25..1.0]
     \\       [--output NAME] [--screensaver [--dismiss-on-input]]
     \\       [--status-fd FD [--live-control]]
@@ -19,6 +22,9 @@ pub const usage =
     \\paperx --render-frames WxH [--hack ID | --random-hack] [--category all|2d|gl]
     \\       [--exclude-hacks ID[,ID...]] [--fps 1..60] [--raw-rgba]
     \\       (--duration SECONDS | --frames N)
+    \\All rendering modes: [--beat-pulse 0..1] [--beat-glow 0..1] [--vignette 0..1]
+    \\                     [--test-beat | --beat-clock [PORT]]
+    \\Wayland only: [--audio [--audio-source sink|mic | --audio-app NAME]]
     \\
 ;
 
@@ -32,6 +38,13 @@ const Flag = enum {
     @"exclude-hacks",
     @"cycle-seconds",
     @"beat-clock",
+    @"beat-pulse",
+    @"beat-glow",
+    vignette,
+    @"test-beat",
+    audio,
+    @"audio-source",
+    @"audio-app",
     @"cycle-bars",
     @"transition-ms",
     fps,
@@ -119,6 +132,11 @@ pub const Options = struct {
     filter: catalog.Filter = .{},
     cycle_seconds: ?u32 = null,
     beat_clock: ?u16 = null,
+    fx: fx.Settings = .{},
+    test_beat: bool = false,
+    audio: bool = false,
+    audio_source: AudioSource = .sink,
+    audio_app: ?[:0]const u8 = null,
     cycle_bars: ?u8 = null,
     transition_ms: u16 = 0,
     fps: u8 = 30,
@@ -170,6 +188,8 @@ pub const Options = struct {
                 .screensaver => o.screensaver = true,
                 .@"dismiss-on-input" => o.dismiss = true,
                 .@"live-control" => o.control = true,
+                .@"test-beat" => o.test_beat = true,
+                .audio => o.audio = true,
                 .@"beat-clock" => {
                     if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "--")) {
                         i += 1;
@@ -189,6 +209,14 @@ pub const Options = struct {
                         .@"exclude-hacks" => o.filter.excluded = try catalog.parseExcluded(val),
                         .@"cycle-seconds" => o.cycle_seconds = try number(u32, val, 5, 86_400),
                         .@"cycle-bars" => o.cycle_bars = try number(u8, val, beat_clock.min_cycle_bars, beat_clock.max_cycle_bars),
+                        .@"beat-pulse" => o.fx.pulse = try fx.parseAmount(val),
+                        .@"beat-glow" => o.fx.glow = try fx.parseAmount(val),
+                        .vignette => o.fx.vignette = try fx.parseAmount(val),
+                        .@"audio-source" => o.audio_source = std.meta.stringToEnum(AudioSource, val) orelse return error.InvalidAudioSource,
+                        .@"audio-app" => {
+                            if (!pipewire_app.validName(val)) return error.InvalidAudioAppName;
+                            o.audio_app = val;
+                        },
                         .@"transition-ms" => o.transition_ms = try parseTransitionMs(val),
                         .fps => o.fps = try parseFps(val),
                         .@"render-scale" => o.scale = try parseScale(val),
@@ -216,18 +244,25 @@ pub const Options = struct {
             .list => &.{.@"list-hacks"},
             .list_json => &.{ .@"list-hacks-json", .category },
             .help => &.{.help},
-            .wallpaper => &.{ .hack, .@"random-hack", .category, .@"exclude-hacks", .@"cycle-seconds", .@"beat-clock", .@"cycle-bars", .@"transition-ms", .fps, .@"render-scale", .output, .screensaver, .@"dismiss-on-input", .@"status-fd", .@"live-control" },
+            .wallpaper => &.{ .hack, .@"random-hack", .category, .@"exclude-hacks", .@"cycle-seconds", .@"cycle-bars", .@"transition-ms", .fps, .@"render-scale", .output, .screensaver, .@"dismiss-on-input", .@"status-fd", .@"live-control" },
             .preview => &.{ .@"preview-live", .hack, .@"random-hack", .category, .@"exclude-hacks", .fps, .width, .height, .frames },
             .still => &.{ .@"export-still-png", .hack, .@"random-hack", .category, .@"exclude-hacks", .width, .height, .frames },
             .render => &.{ .@"render-frames", .hack, .@"random-hack", .category, .@"exclude-hacks", .fps, .frames, .duration, .@"raw-rgba" },
         };
         for (flags) |flag| allowed.insert(flag);
+        switch (o.mode) {
+            .wallpaper, .preview, .still, .render => for ([_]Flag{ .@"beat-pulse", .@"beat-glow", .vignette, .@"test-beat", .@"beat-clock" }) |flag| allowed.insert(flag),
+            else => {},
+        }
+        if (o.mode == .wallpaper) for ([_]Flag{ .audio, .@"audio-source", .@"audio-app" }) |flag| allowed.insert(flag);
         if (!allowed.supersetOf(seen)) return error.ConflictingOptions;
         if (seen.contains(.hack) and o.random_hack) return error.ConflictingOptions;
         if (o.cycle_seconds != null and (o.beat_clock != null or o.cycle_bars != null)) return error.ConflictingOptions;
-        if (o.control and (o.cycling() or o.beat_clock != null)) return error.ConflictingOptions;
-        if (o.beat_clock != null and o.cycle_bars == null) return error.BeatClockRequiresCycleBars;
+        if (o.control and o.cycling()) return error.ConflictingOptions;
         if (o.cycle_bars != null and o.beat_clock == null) return error.CycleBarsRequiresBeatClock;
+        if (!o.audio and (o.audio_app != null or seen.contains(.@"audio-source"))) return error.AudioRequired;
+        if ((o.audio and (o.test_beat or o.beat_clock != null)) or (o.test_beat and o.beat_clock != null)) return error.ConflictingOptions;
+        if (o.audio_app != null and o.audio_source == .mic) return error.ConflictingOptions;
         if (seen.contains(.category) and o.mode != .list_json and !o.random_hack and !o.cycling()) return error.ConflictingOptions;
         if (seen.contains(.@"exclude-hacks") and !o.random_hack and !o.cycling()) return error.ConflictingOptions;
         if (o.dismiss and !o.screensaver) return error.DismissRequiresScreensaver;
@@ -499,9 +534,9 @@ test "beat-clock and cycle-bars parse ports, bounds, pairings, and conflicts" {
     const max_port = try Options.parse(&.{ "--beat-clock", "65535", "--cycle-bars", "2" });
     try std.testing.expectEqual(@as(?u16, 65535), max_port.beat_clock);
 
-    // Missing pair errors.
-    try std.testing.expectError(error.BeatClockRequiresCycleBars, Options.parse(&.{"--beat-clock"}));
-    try std.testing.expectError(error.BeatClockRequiresCycleBars, Options.parse(&.{ "--beat-clock", "41925" }));
+    // A clock can drive FX without enabling cycling.
+    try std.testing.expect(!(try Options.parse(&.{"--beat-clock"})).cycling());
+    try std.testing.expectEqual(@as(?u16, 41925), (try Options.parse(&.{ "--beat-clock", "41925" })).beat_clock);
     try std.testing.expectError(error.CycleBarsRequiresBeatClock, Options.parse(&.{ "--cycle-bars", "4" }));
 
     // Port validation.
@@ -531,6 +566,32 @@ test "beat-clock and cycle-bars parse ports, bounds, pairings, and conflicts" {
     try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--list-hacks-json", "--beat-clock", "--cycle-bars", "4" }));
     try std.testing.expectError(error.DuplicateOption, Options.parse(&.{ "--beat-clock", "--beat-clock=41920", "--cycle-bars", "4" }));
     try std.testing.expectError(error.DuplicateOption, Options.parse(&.{ "--beat-clock", "--cycle-bars", "4", "--cycle-bars", "8" }));
+}
+
+test "FX and beat sources are opt-in and capture modes validate routing" {
+    const defaults = try Options.parse(&.{});
+    try std.testing.expect(!defaults.fx.enabled() and !defaults.audio and !defaults.test_beat and defaults.beat_clock == null);
+    const wallpaper = try Options.parse(&.{ "--screensaver", "--audio", "--audio-app", "Paper App A", "--beat-pulse", "0.25", "--beat-glow", "1", "--vignette", "0.0" });
+    try std.testing.expectEqualStrings("Paper App A", wallpaper.audio_app.?);
+    try std.testing.expectEqual(fx.Settings{ .pulse = 0.25, .glow = 1 }, wallpaper.fx);
+    try std.testing.expectEqual(AudioSource.mic, (try Options.parse(&.{ "--audio", "--audio-source", "mic" })).audio_source);
+    _ = try Options.parse(&.{ "--beat-clock", "--status-fd", "3", "--live-control" });
+    _ = try Options.parse(&.{ "--preview-live", "--test-beat", "--vignette", "1" });
+    _ = try Options.parse(&.{ "--export-still-png", "still.png", "--beat-clock", "--beat-pulse", "1" });
+    _ = try Options.parse(&.{ "--render-frames", "10x10", "--frames", "1", "--test-beat", "--beat-glow", "1" });
+    for ([_][]const [:0]const u8{
+        &.{ "--audio", "--test-beat" },                                 &.{ "--audio", "--beat-clock" },                                                    &.{ "--test-beat", "--beat-clock" },
+        &.{ "--audio", "--audio-app", "app", "--audio-source", "mic" }, &.{ "--audio", "--audio-app", "app", "--test-beat" },                               &.{ "--preview-live", "--audio" },
+        &.{ "--export-still-png", "a.png", "--audio" },                 &.{ "--render-frames", "10x10", "--frames", "2", "--audio", "--audio-app", "app" }, &.{ "--list-hacks", "--beat-pulse", "1" },
+    }) |args| try std.testing.expectError(error.ConflictingOptions, Options.parse(args));
+    try std.testing.expectError(error.AudioRequired, Options.parse(&.{ "--audio-app", "app" }));
+    try std.testing.expectError(error.AudioRequired, Options.parse(&.{ "--audio-source", "mic" }));
+    try std.testing.expectError(error.InvalidAudioSource, Options.parse(&.{ "--audio", "--audio-source", "auto" }));
+    try std.testing.expectError(error.InvalidAudioAppName, Options.parse(&.{ "--audio", "--audio-app", "bad\napp" }));
+    for ([_][:0]const u8{ "nan", "inf", "-0.1", "1e0", "0..4" }) |bad|
+        try std.testing.expectError(error.InvalidNumber, Options.parse(&.{ "--vignette", bad }));
+    for ([_][:0]const u8{ "2", "1.01", "01.00000000000000000001" }) |bad|
+        try std.testing.expectError(error.OutOfRange, Options.parse(&.{ "--beat-glow", bad }));
 }
 
 test "transition-ms defaults to zero, parses 0..2000 bounds, and rejects conflicts" {

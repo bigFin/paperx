@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
+import argparse
 import contextlib
 import ctypes
 import errno
@@ -54,22 +55,29 @@ class Task:
     state: str
     parent: int
     args: list
+    start_ticks: int
+    exe: str | None
 
     @property
     def name(self):
         return Path(self.args[0]).name if self.args else ""
 
 
-def task(pid):
+def task(pid, details=False):
     try:
         stat = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
         args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # A procfs entry can disappear between open() and read().
         return None
-    return Task(stat[0], int(stat[1]), [os.fsdecode(a) for a in args])
+    exe = None
+    if details:
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            exe = os.readlink(f"/proc/{pid}/exe")
+    return Task(stat[0], int(stat[1]), [os.fsdecode(a) for a in args], int(stat[19]), exe)
 
 
-def descendants(proc):
+def descendants(proc, details=False):
     out = {}
     pending = [proc.pid]
     while pending:
@@ -77,10 +85,10 @@ def descendants(proc):
         for file in Path(f"/proc/{parent}/task").glob("*/children"):
             try:
                 ids = file.read_text().split()
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 continue
             for pid in map(int, ids):
-                if pid not in out and (entry := task(pid)) is not None:
+                if pid not in out and (entry := task(pid, details)) is not None:
                     out[pid] = entry
                     pending.append(pid)
     return out
@@ -153,7 +161,103 @@ class Status:
         return line.decode()
 
 
-def run(exe):
+def verify_bar_cycle(wallpaper, screenshot, seen_pids, ids_2d, attempt, *, follow_bars):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    allowed = {"xmatrix", "phosphor"}
+    exclude = ",".join(h for h in ids_2d if h not in allowed)
+    def now():
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+    started = now()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx, \
+         wallpaper("--hack", "bsod", "--category", "2d", "--exclude-hacks", exclude,
+                   "--beat-clock", str(port), "--cycle-bars", "1", "--output", "HEADLESS-1") as (p, status):
+        def snapshot():
+            snap = descendants(p, details=True)
+            seen_pids.update(snap)
+            return snap
+
+        def record(phase, snap):
+            elapsed = now() - started
+            print("cycle diagnostic " + json.dumps(dict(attempt=attempt, phase=phase, paperx_pid=p.pid,
+                  elapsed_s=elapsed, descendants=[dict(pid=pid, ppid=e.parent, exe=e.exe,
+                  cmdline=e.args, state=e.state, start_ticks=e.start_ticks) for pid, e in sorted(snap.items())])), flush=True)
+            return elapsed
+
+        def producers(snap):
+            # Only direct producers count. BSOD can launch and reap a short-lived
+            # xscreensaver-getimage helper without changing wallpaper sessions.
+            return {pid: (e.start_ticks, e.exe, tuple(e.args)) for pid, e in snap.items()
+                    if e.parent == p.pid and e.exe and Path(e.exe).name == e.name and
+                    ((e.name == "Xvfb" and "-displayfd" in e.args) or
+                     (Path(e.exe).parent.name == "xscreensaver" and e.args[1:] == ["--root"]))}
+
+        def send(beat, playing, seq):
+            when = now() - started
+            tx.sendto(f"PAPERBEAT/1 120 {beat:.3f} 4 {playing} {seq} verify".encode(), ("127.0.0.1", port))
+            print(f"cycle packet: attempt {attempt}, elapsed {when:.6f}s, beat {beat}, playing {playing}", flush=True)
+            return when
+
+        assert status.read() == "READY"
+        before = snapshot()
+        record("ready-before-packets", before)
+        active = producers(before)
+        assert sorted(Path(exe).name for _, exe, _ in active.values()) == ["Xvfb", "bsod"], before
+        assert screenshot("HEADLESS-1")[0]
+
+        # Keep the original stop, beat-zero, and mid-bar stimulus. The running
+        # oscillator can legitimately reach beat 4 on its own at 120 BPM.
+        send(0, 0, 1)
+        time.sleep(.05)
+        at_zero = send(0, 1, 2)
+        time.sleep(.15)
+        at_two = send(2, 1, 3)
+        time.sleep(.15)
+        after = snapshot()
+        elapsed = record("before-bar-one", after)
+        earliest = min(at_zero + 2, at_two + 1)
+        assert elapsed < earliest, ("fixture overshot earliest predicted bar 1", elapsed, earliest)
+        assert producers(after) == active, "producer changed before bar 1; see cycle diagnostic snapshots"
+        print(f"cycle pre-boundary PASS {attempt}: elapsed {elapsed:.6f}s, earliest bar {earliest:.6f}s, "
+              f"all-descendant PID set changed={before.keys() != after.keys()}", flush=True)
+        assert screenshot("HEADLESS-1")[0]
+        if not follow_bars:
+            p.terminate()
+            assert p.wait(5) == 0
+            return
+
+        def swapped(previous, wanted, bar):
+            deadline = now() + 12
+            samples = 0
+            while now() < deadline:
+                assert screenshot("HEADLESS-1")[0], f"blank frame during PAPERBEAT/1 bar-{bar} warm-swap"
+                samples += 1
+                snap = snapshot()
+                current = producers(snap)
+                if previous.keys().isdisjoint(snap) and len(current) == 2:
+                    names = {Path(exe).name for _, exe, _ in current.values()}
+                    if "Xvfb" in names and (names & wanted):
+                        record(f"after-bar-{bar}", snap)
+                        return current, next(iter(names & wanted)), samples
+                time.sleep(.03)
+            raise AssertionError(f"PAPERBEAT/1 bar {bar} did not switch to a distinct allowed 2d hack")
+
+        send(4, 1, 4)
+        active, first, samples1 = swapped(active, allowed, 1)
+        send(5, 1, 5)
+        time.sleep(.05)
+        send(8, 1, 6)
+        _, second, samples2 = swapped(active, allowed - {first}, 2)
+        assert p.poll() is None and screenshot("HEADLESS-1")[0]
+        p.terminate()
+        assert p.wait(5) == 0
+    print(f"Sway PAPERBEAT/1 --beat-clock {port} --cycle-bars 1 --category 2d: "
+          f"bsod -> {first} ({samples1} nonblank samples) -> {second} ({samples2} nonblank samples), same PID")
+
+
+def run(exe, cycle_repeats=1):
     tools = {name: shutil.which(name) for name in ("sway", "swaymsg", "grim", "xdpyinfo", "wtype")}
     assert all(tools.values()), f"missing fixture tools: {[n for n, path in tools.items() if not path]}"
     # PID 1 in a container need not reap orphans. Adopt them in this fixture
@@ -219,7 +323,6 @@ def run(exe):
             ["--cycle-seconds", "86401"],
             ["--cycle-seconds", "10", "--live-control", "--status-fd", "3"],
             ["--preview-live", "--cycle-seconds", "10"],
-            ["--beat-clock"],
             ["--cycle-bars", "4"],
             ["--beat-clock", "80", "--cycle-bars", "4"],
             ["--beat-clock", "--cycle-bars", "0"],
@@ -997,82 +1100,18 @@ def run(exe):
             print(f"Sway auto-cycle recovery: killed candidate Xvfb, active xmatrix survived ({len(active_digests)} live frames), "
                   f"retry candidate started after {retry_delay:.2f}s, SIGTERM during warmup exited 0 cleanly")
 
+            for attempt in range(1, cycle_repeats + 1):
+                # Repeat the pre-boundary checkpoint on fresh sessions. Keep
+                # the original two-bar smoke test on the final session.
+                verify_bar_cycle(wallpaper, screenshot, seen_pids, ids_2d, attempt,
+                                 follow_bars=attempt == cycle_repeats)
+                cleanup("PAPERBEAT/1 bar-synced auto-cycle")
+            print(f"cycle result: {cycle_repeats}/{cycle_repeats} pre-boundary checks and two-bar smoke test passed", flush=True)
+
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe_sock:
                 probe_sock.bind(("127.0.0.1", 0))
                 beat_port = probe_sock.getsockname()[1]
-            assert beat_port >= 1024, beat_port
-            beat_allowed = {"xmatrix", "phosphor"}
-            beat_exclude = ",".join(h for h in ids_2d if h not in beat_allowed)
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as beat_tx, \
-                 wallpaper("--hack", "bsod", "--category", "2d", "--exclude-hacks", beat_exclude,
-                           "--beat-clock", str(beat_port), "--cycle-bars", "1", "--output", "HEADLESS-1") as (p, status):
-                assert status.read() == "READY"
-                initial_children = descendants(p)
-                seen_pids.update(initial_children)
-                assert sum(entry.name == "bsod" for entry in initial_children.values()) == 1
-                assert screenshot("HEADLESS-1")[0]
-
-                def send_beat(beat_pos, playing=1, seq=0):
-                    msg = f"PAPERBEAT/1 120 {beat_pos:.3f} 4 {playing} {seq} verify".encode()
-                    beat_tx.sendto(msg, ("127.0.0.1", beat_port))
-
-                # Stopped transport and mid-bar 0 ticks must NOT trigger a swap.
-                send_beat(0.0, playing=0, seq=1)
-                time.sleep(.05)
-                send_beat(0.0, playing=1, seq=2)
-                time.sleep(.15)
-                send_beat(2.0, playing=1, seq=3)
-                time.sleep(.15)
-                assert descendants(p).keys() == initial_children.keys(), "swapped prematurely before bar 1 boundary"
-                assert screenshot("HEADLESS-1")[0]
-
-                # Cross bar 1 (beat 4.0) -> must warm-swap cleanly to xmatrix or phosphor with zero blank frames.
-                send_beat(4.0, playing=1, seq=4)
-                beat_samples_1 = 0
-                beat_deadline = time.monotonic() + 12
-                swap1_children = None
-                swap1_hack = None
-                while time.monotonic() < beat_deadline:
-                    assert screenshot("HEADLESS-1")[0], "blank frame during PAPERBEAT/1 bar-1 warm-swap"
-                    beat_samples_1 += 1
-                    snap = descendants(p)
-                    seen_pids.update(snap)
-                    if initial_children.keys().isdisjoint(snap):
-                        hacks = [entry.name for entry in snap.values()
-                                 if entry.parent == p.pid and entry.name != "Xvfb"]
-                        if len(hacks) == 1 and hacks[0] in beat_allowed:
-                            swap1_children = snap
-                            swap1_hack = hacks[0]
-                            break
-                    time.sleep(.03)
-                assert swap1_hack is not None, "PAPERBEAT/1 bar 1 did not trigger warm-swap to allowed 2d hack"
-
-                # Cross bar 2 (beat 8.0) -> must warm-swap cleanly to the OTHER distinct allowed 2d hack.
-                send_beat(5.0, playing=1, seq=5)
-                time.sleep(.05)
-                send_beat(8.0, playing=1, seq=6)
-                beat_samples_2 = 0
-                beat_deadline2 = time.monotonic() + 12
-                swap2_hack = None
-                while time.monotonic() < beat_deadline2:
-                    assert screenshot("HEADLESS-1")[0], "blank frame during PAPERBEAT/1 bar-2 warm-swap"
-                    beat_samples_2 += 1
-                    snap = descendants(p)
-                    seen_pids.update(snap)
-                    if swap1_children.keys().isdisjoint(snap):
-                        hacks = [entry.name for entry in snap.values()
-                                 if entry.parent == p.pid and entry.name != "Xvfb"]
-                        if len(hacks) == 1 and hacks[0] in (beat_allowed - {swap1_hack}):
-                            swap2_hack = hacks[0]
-                            break
-                    time.sleep(.03)
-                assert swap2_hack is not None, "PAPERBEAT/1 bar 2 did not warm-swap to distinct allowed 2d hack"
-                assert p.poll() is None and screenshot("HEADLESS-1")[0]
-                p.terminate()
-                assert p.wait(5) == 0
-            cleanup("PAPERBEAT/1 bar-synced auto-cycle")
-            print(f"Sway PAPERBEAT/1 --beat-clock {beat_port} --cycle-bars 1 --category 2d: "
-                  f"bsod -> {swap1_hack} ({beat_samples_1} nonblank samples) -> {swap2_hack} ({beat_samples_2} nonblank samples), same PID")
+            beat_exclude = ",".join(h for h in ids_2d if h not in {"xmatrix", "phosphor"})
 
             def set_clock_output(enabled):
                 action = "enable" if enabled else "disable"
@@ -1337,6 +1376,10 @@ def interrupted(signum, _frame):
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, interrupted)
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: verify.py /path/to/paperx")
-    run(str(Path(sys.argv[1]).resolve(strict=True)))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("exe", type=Path)
+    parser.add_argument("--cycle-repeats", type=int, default=1)
+    args = parser.parse_args()
+    if args.cycle_repeats < 1:
+        parser.error("--cycle-repeats must be positive")
+    run(str(args.exe.resolve(strict=True)), args.cycle_repeats)

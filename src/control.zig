@@ -2,13 +2,28 @@
 const std = @import("std");
 const catalog = @import("catalog.zig");
 const cli = @import("cli.zig");
+const effects = @import("fx.zig");
 pub const limit = 4096;
+
+const FxUpdate = struct {
+    const Key = enum { pulse, glow, vignette };
+    values: std.EnumArray(Key, ?f32) = .initFill(null),
+
+    pub fn applied(update: FxUpdate, settings: effects.Settings) effects.Settings {
+        var result = settings;
+        inline for (std.meta.fields(Key)) |field| {
+            if (update.values.get(@enumFromInt(field.value))) |value| @field(result, field.name) = value;
+        }
+        return result;
+    }
+};
 
 pub const Command = union(enum) {
     hack: *const catalog.Hack,
     fps: u8,
     scale: f64,
     transition: u16,
+    fx: FxUpdate,
 };
 
 pub const Line = struct {
@@ -53,9 +68,46 @@ pub const Line = struct {
             if (tok.next() != null) return error.ExtraArguments;
             return .{ .transition = try cli.parseTransitionMs(val) };
         }
+        if (std.mem.eql(u8, cmd, "FX")) {
+            var update: FxUpdate = .{};
+            var arg = tok.next() orelse return error.MissingFx;
+            while (true) {
+                const sep = std.mem.indexOfScalar(u8, arg, '=') orelse return error.InvalidFxAssignment;
+                const key = std.meta.stringToEnum(FxUpdate.Key, arg[0..sep]) orelse return error.UnknownFxKey;
+                if (update.values.get(key) != null) return error.DuplicateFxKey;
+                update.values.set(key, try effects.parseAmount(arg[sep + 1 ..]));
+                arg = tok.next() orelse break;
+            }
+            return .{ .fx = update };
+        }
         return error.UnknownCommand;
     }
 };
+
+test "FX updates any subset atomically and rejects invalid assignments" {
+    var settings: effects.Settings = .{ .glow = 0.25 };
+    const apply = struct {
+        fn run(current: *effects.Settings, text: []const u8) !void {
+            current.* = (try (Line{ .text = text }).parse()).fx.applied(current.*);
+        }
+    }.run;
+    try apply(&settings, "FX 1 pulse=1 vignette=0.5");
+    const expected: effects.Settings = .{ .pulse = 1, .glow = 0.25, .vignette = 0.5 };
+    try std.testing.expectEqual(expected, settings);
+    for ([_]struct { line: []const u8, err: anyerror }{
+        .{ .line = "FX 2", .err = error.MissingFx },
+        .{ .line = "FX 2 pulse=0 fade=0", .err = error.UnknownFxKey },
+        .{ .line = "FX 2 pulse=0 glow=2", .err = error.OutOfRange },
+        .{ .line = "FX 2 pulse=0 glow=nan", .err = error.InvalidNumber },
+        .{ .line = "FX 2 pulse=0 pulse=1", .err = error.DuplicateFxKey },
+        .{ .line = "FX 2 pulse=0 vignette", .err = error.InvalidFxAssignment },
+    }) |case| {
+        try std.testing.expectError(case.err, apply(&settings, case.line));
+        try std.testing.expectEqual(expected, settings);
+    }
+    try apply(&settings, "FX +03 pulse=0 glow=0 vignette=0\r");
+    try std.testing.expect(!settings.enabled());
+}
 
 pub const Reader = struct {
     bytes: [limit + 1]u8 = undefined,

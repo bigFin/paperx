@@ -5,6 +5,8 @@ const c = os.c;
 const session = @import("session.zig");
 const supervisor = @import("supervisor.zig");
 const Options = @import("cli.zig").Options;
+const beat_clock = @import("beat_clock.zig");
+const fx = @import("fx.zig");
 const stdout_poll: c.struct_pollfd = .{ .fd = 1, .events = 0, .revents = 0 };
 const stdout_errors = c.POLLERR | c.POLLHUP | c.POLLNVAL;
 
@@ -38,6 +40,11 @@ pub fn run(o: Options) !void {
     const size = o.size.?;
     // An already-closed reader should not start an X server, even in raw mode.
     if (streaming and (os.stopping() or stdoutGone())) return;
+    var receiver = if (o.beat_clock) |port| try beat_clock.Receiver.init(port) else null;
+    defer if (receiver) |rx| rx.deinit();
+    var cycler: beat_clock.Cycler = .{};
+    var effects: fx.Processor = .{};
+    defer effects.deinit(os.alloc);
     if (streaming and !o.raw_rgba) {
         var header: [80]u8 = undefined;
         if (!try send(try std.fmt.bufPrint(&header, "paperx-live/1 {d} {d} rgba8\n", .{ size.w, size.h }))) return;
@@ -57,30 +64,38 @@ pub fn run(o: Options) !void {
     var epoch = os.now();
     while (!os.stopping()) {
         supervisor.collect();
+        if (receiver) |*rx| _ = try rx.pollCycle(&cycler, false, false);
         const slot = s.first orelse (try s.tick(0, o.fps) orelse {
             if (render) {
                 fds.clearRetainingCapacity();
                 try fds.append(os.alloc, stdout_poll);
                 try session.watch(&fds, os.signal_fd);
+                if (receiver) |rx| try session.watch(&fds, rx.fd);
                 var deadline: ?i64 = null;
                 try s.poll(&fds, &deadline, false, true);
-                const timeout: c_int = @intCast(@max(0, deadline.? - os.now()));
+                const timeout: c_int = if (receiver != null and receiver.?.catching_up) 0 else @intCast(@max(0, deadline.? - os.now()));
                 _ = c.poll(fds.items.ptr, fds.items.len, timeout);
                 if (fds.items[0].revents & stdout_errors != 0) return;
             } else os.pause(3);
             continue;
         });
         s.first = null;
+        const frame = s.memory.frame(slot);
+        const keep = streaming or session.nonblack(frame);
+        if (keep and o.fx.enabled()) {
+            const energy = if (o.test_beat) fx.testBeat(@as(f64, @floatFromInt(count)) / @as(f64, @floatFromInt(o.fps))) else if (receiver) |*rx| fx.clockBeat(rx, os.boottimeNs()) else 0;
+            try effects.apply(os.alloc, frame, size, o.fx, energy);
+        }
         if (streaming) {
-            session.rgba(pixels, s.memory.frame(slot));
+            session.rgba(pixels, frame);
             if (!try send(pixels)) return;
-        } else if (session.nonblack(s.memory.frame(slot))) {
+        } else if (keep) {
             // A blink or fade on the final frame should not turn a successful
             // still export into an empty image. The warm frame is nonblack.
-            session.rgba(pixels, s.memory.frame(slot));
+            session.rgba(pixels, frame);
         }
+        count +%= 1;
         if (o.frames) |limit| {
-            count += 1;
             if (count == limit) {
                 if (!streaming and !os.stopping()) {
                     var image: c.png_image = std.mem.zeroes(c.png_image);

@@ -12,6 +12,8 @@ nix build . -L
 ./result/bin/paperx --hack xmatrix --output DP-1
 ./result/bin/paperx --random-hack --category 2d --exclude-hacks bsod --cycle-seconds 60 --transition-ms 400
 ./result/bin/paperx --random-hack --beat-clock --cycle-bars 4 --transition-ms 400
+./result/bin/paperx --hack glmatrix --test-beat --beat-pulse 0.6 --beat-glow 0.4 --vignette 0.5
+./result/bin/paperx --hack glmatrix --audio --audio-app 'Firefox' --beat-pulse 0.6
 ./result/bin/paperx --screensaver --dismiss-on-input --hack flurry
 ./result/bin/paperx --export-still-png still.png --hack bsod
 ./result/bin/paperx --preview-live --hack glmatrix --frames 6 > preview.rgba
@@ -48,7 +50,7 @@ before activating a warmed replacement hack (from `--live-control` `HACK`,
 `--cycle-seconds`, or `--cycle-bars`), `paperx` snapshots each output's
 outgoing frame, alpha-blends from that snapshot into incoming frames using
 monotonic `CLOCK_BOOTTIME` progress, and frees the snapshot once the transition
-finishes to return to zero-copy presentation. Output resizes and `SCALE`
+finishes to return to the unmodified presentation path when FX are off. Output resizes and `SCALE`
 changes switch directly at the new resolution, and rapid back-to-back hack
 swaps rebase cleanly from the current blended frame. With the default `0`,
 swaps switch immediately with zero snapshot or blend overhead.
@@ -85,9 +87,45 @@ For supervised use, put paperx in a systemd service with
 service and remove the private runtime directory even after a hard kill.
 
 The X11 and Wayland buffers share one two-slot memfd per renderer when MIT-SHM
-1.2 is available. `paperx` never converts wallpaper pixels and waits for the
+1.2 is available. With FX off and no active crossfade, `paperx` presents the
+captured bytes unchanged, without a pixel pass. It waits for the
 compositor's `wl_buffer.release` before reusing each slot. Without FD-backed
 MIT-SHM, it copies `GetImage` bytes into the same presentation buffers instead.
+
+## Beat effects and optional audio
+
+Wallpaper, screensaver, live preview, PNG export, and video frame export
+accept these effects. Each takes a decimal from `0.0` to `1.0` and defaults to
+`0.0` (off):
+
+- `--beat-pulse` softly zooms toward the center as the energy rises.
+- `--beat-glow` lifts highlights as the energy rises.
+- `--vignette` darkens the edges independently of the beat.
+
+Use one source for pulse and glow. Without a source, their energy is zero.
+`--test-beat` generates a repeatable 124 BPM envelope, using frame time for
+headless output. `--beat-clock [PORT]` follows a playing `PAPERBEAT/1` clock on
+loopback and falls silent when it stops or loses lock. It does not rotate hacks
+unless you also pass `--cycle-bars N` in Wayland mode. Neither beat source
+opens PipeWire.
+
+`--audio` is available only in live Wayland modes. It captures the default
+desktop sink's monitor. `--audio --audio-source mic` explicitly captures the
+default microphone. PaperX never falls back from another source to the mic.
+`--audio --audio-app NAME` listens to one playback stream, not the whole
+desktop. It matches the application name, process binary, or node name
+case-insensitively, preferring exact matches, then those same fields in order,
+then the lowest serial. It stays silent when the app is absent and can follow
+the app when it returns. `--audio` cannot be combined with either beat source,
+and `--audio-app` cannot be combined with microphone capture.
+
+The default package does not link or ship PipeWire. Only `--audio` loads
+`libpipewire-0.3.so.0`, first by soname and then from `../lib` next to the
+resolved `pw-record` on `PATH`. Capture needs a running PipeWire server and
+session manager. If the library is unavailable, PaperX continues without
+audio. It refuses capture if `PIPEWIRE_NODE` or `PIPEWIRE_AUTOCONNECT` is set
+(even to an empty value), or if `PIPEWIRE_PROPS` is nonempty, because those
+variables can override stream routing.
 
 ## Control and headless output
 
@@ -106,6 +144,9 @@ Wayland commits, or `WAITING_FOR_OUTPUT` when no output matches. With
   milliseconds live. Passing `0` cancels any in-flight fade immediately and
   releases its snapshot; nonzero values preserve any in-flight fade's current
   progress without rewinding and finish the remaining blend at the new rate.
+- `FX <seq> pulse=<0..1> glow=<0..1> vignette=<0..1>` updates any nonempty subset
+  of those settings without restarting Xvfb or the hack. An unknown or repeated
+  key, or an invalid value, rejects the entire update.
 
 The status stream replies `OK <seq>\n` or `ERR <seq> <reason>\n`. Closing or
 half-closing stdin gives the engine up to two seconds to finish pending replies.
@@ -136,9 +177,11 @@ stops the export and cleans up its private Xvfb session.
 
 ```sh
 nix develop -c zig build test --summary all
-nix build . -L
+pkg=$(nix build --no-link --print-out-paths .)
 nix flake check
-nix develop -c python3 tests/verify.py ./result/bin/paperx
+nix develop -c python3 tests/verify.py "$pkg/bin/paperx"
+nix develop -c python3 tests/verify-fx.py "$pkg/bin/paperx"
+nix develop -c dbus-run-session -- python3 tests/verify-pipewire.py "$pkg/bin/paperx"
 ```
 
 Licensed GPL-3.0-only. Vendored Wayland protocol XML preserves its own notices.
