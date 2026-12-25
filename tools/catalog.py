@@ -50,9 +50,10 @@ def catalog(prefix):
         description = entry.find("_description")
         # Upstream 6.15 actually spells _label as a root attribute.
         label = text(label) if label is not None else normalize(entry.get("_label", ""))
-        if not label or description is None or not text(description):
+        gl_attr = entry.get("gl")
+        if not label or description is None or not text(description) or gl_attr not in (None, "no", "yes"):
             continue
-        yield name, label, text(description), entry.get("gl") == "yes"
+        yield name, label, text(description), gl_attr == "yes"
 
 
 def literal(value):
@@ -63,10 +64,12 @@ def literal(value):
 def main(out, prefix, xvfb, dri, helpers, fonts):
     prefix = Path(prefix)
     rows = list(catalog(prefix))
-    if not rows or not {"xmatrix", "glmatrix"} <= {row[0] for row in rows}:
+    if (not rows or not {"xmatrix", "glmatrix"} <= {row[0] for row in rows}
+            or not any(row[3] for row in rows) or not any(not row[3] for row in rows)):
         raise SystemExit("xscreensaver catalog is missing required native renderers")
     lines = [
-        "pub const Hack = struct { id: [:0]const u8, label: []const u8, description: []const u8, gl: bool };",
+        'pub const HackCategory = enum { @"2d", gl };',
+        "pub const Hack = struct { id: [:0]const u8, label: []const u8, description: []const u8, category: HackCategory, gl: bool };",
         f"pub const xvfb: [:0]const u8 = {literal(xvfb)};",
         f'pub const hack_dir: [:0]const u8 = {literal(prefix / "libexec/xscreensaver")};',
         f"pub const dri: [:0]const u8 = {literal(dri)};",
@@ -77,8 +80,9 @@ def main(out, prefix, xvfb, dri, helpers, fonts):
         "pub const hacks: []const Hack = &.{",
     ]
     for name, label, description, gl in rows:
+        category = ".gl" if gl else '.@"2d"'
         lines.append(f"    .{{ .id = {literal(name)}, .label = {literal(label)}, "
-                     f".description = {literal(description)}, .gl = {str(gl).lower()} }},")
+                     f".description = {literal(description)}, .category = {category}, .gl = {str(gl).lower()} }},")
     lines.append("};\n")
     Path(out).write_text("\n".join(lines), encoding="utf-8")
 

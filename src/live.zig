@@ -7,6 +7,7 @@ const wp = wayland.wp;
 const os = @import("os.zig");
 const c = os.c;
 const a = os.alloc;
+const beat_clock = @import("beat_clock.zig");
 const catalog = @import("catalog.zig");
 const shm = @import("shm.zig");
 const control = @import("control.zig");
@@ -339,8 +340,8 @@ const Swap = struct {
     control: bool,
 };
 
-fn fallbackHack(current: *const catalog.Hack, cycle_seconds: ?u32, ready: ?bool) ?*const catalog.Hack {
-    if (cycle_seconds != null and ready != true) return catalog.random(current);
+fn fallbackHack(current: *const catalog.Hack, filter: catalog.Filter, cycling: bool, ready: ?bool) ?*const catalog.Hack {
+    if (cycling and ready != true) return filter.random(current);
     return null;
 }
 
@@ -361,6 +362,8 @@ const App = struct {
     scale: f64,
     swap: ?Swap = null,
     cycle_at: ?i64 = null,
+    beat_receiver: ?beat_clock.Receiver = null,
+    beat_cycler: beat_clock.Cycler = .{},
     awaiting_flush: bool = false,
     seq: [control.limit]u8 = undefined,
     seq_len: usize = 0,
@@ -423,6 +426,7 @@ const App = struct {
     fn shmFormat(_: *wl.Shm, _: wl.Shm.Event, _: *App) void {}
 
     fn deinit(app: *App) void {
+        if (app.beat_receiver) |r| r.deinit();
         for (app.outputs.items) |o| o.destroy();
         for (app.seats.items) |s| s.deinit();
         app.outputs.deinit(a);
@@ -464,7 +468,13 @@ const App = struct {
             try app.status.reply(app.seq[0..app.seq_len], err);
         } else {
             std.log.warn("auto-cycle to {s} failed: {s}", .{ s.hack.id, @errorName(err) });
-            app.cycle_at = if (err == error.NoOutput) null else os.now() + 2000;
+            if (app.opts.cycle_seconds != null) {
+                app.cycle_at = if (err == error.NoOutput) null else os.now() + 2000;
+            } else if (err == error.NoOutput) {
+                app.beat_cycler.reset();
+            } else {
+                app.beat_cycler.retryNextBar();
+            }
         }
     }
 
@@ -504,19 +514,36 @@ const App = struct {
                 s.deinit();
             } else i += 1;
         }
+        var any_selected = false;
+        for (app.outputs.items) |o| if (app.outputSelected(o.*)) {
+            any_selected = true;
+            break;
+        };
+        if (app.beat_receiver) |*rx| {
+            const armed = any_selected and app.ready == true;
+            if (try rx.pollCycle(&app.beat_cycler, armed, app.swap != null)) {
+                if (app.swap == null) {
+                    if (app.opts.filter.random(app.current)) |next| {
+                        app.swap = .{
+                            .hack = next,
+                            .scale = app.scale,
+                            .until = os.now() + session.warm_ms,
+                            .control = false,
+                        };
+                    }
+                }
+            }
+        }
         if (app.swap == null) if (app.cycle_at) |when| if (os.now() >= when) {
-            var any_selected = false;
-            for (app.outputs.items) |o| if (app.outputSelected(o.*)) {
-                any_selected = true;
-                break;
-            };
             if (any_selected) {
-                app.swap = .{
-                    .hack = catalog.random(app.current),
-                    .scale = app.scale,
-                    .until = os.now() + session.warm_ms,
-                    .control = false,
-                };
+                if (app.opts.filter.random(app.current)) |next| {
+                    app.swap = .{
+                        .hack = next,
+                        .scale = app.scale,
+                        .until = os.now() + session.warm_ms,
+                        .control = false,
+                    };
+                }
             } else {
                 app.cycle_at = null;
             }
@@ -554,7 +581,7 @@ const App = struct {
                         try app.fail(err);
                         return;
                     }
-                    if (fallbackHack(app.current, app.opts.cycle_seconds, app.ready)) |next| {
+                    if (fallbackHack(app.current, app.opts.filter, app.opts.cycling(), app.ready)) |next| {
                         std.log.warn("cannot start initial {s} on {s} ({s}); falling back to {s}", .{ app.current.id, o.name orelse "output", @errorName(err), next.id });
                         app.current = next;
                         for (app.outputs.items) |out| out.cancelWarm();
@@ -599,6 +626,7 @@ const App = struct {
         }
         if (selected == 0) {
             app.cycle_at = null;
+            app.beat_cycler.reset();
         } else if (selected == active and app.swap == null and app.cycle_at == null) {
             if (app.opts.cycle_seconds) |secs| {
                 app.cycle_at = os.now() + @as(i64, secs) * 1000;
@@ -606,7 +634,9 @@ const App = struct {
         }
         if (!app.awaiting_flush and (selected == 0 or selected == active)) {
             const is_ready = selected != 0;
-            if (app.ready != is_ready and app.status.note(if (is_ready) "READY\n" else "WAITING_FOR_OUTPUT\n")) app.ready = is_ready;
+            if (app.ready != is_ready and app.status.note(if (is_ready) "READY\n" else "WAITING_FOR_OUTPUT\n")) {
+                app.ready = is_ready;
+            }
         }
     }
 
@@ -672,8 +702,18 @@ const App = struct {
         app.fds.clearRetainingCapacity();
         try app.fds.appendSlice(a, &base);
         try session.watch(&app.fds, os.signal_fd);
+        if (app.beat_receiver) |rx| try session.watch(&app.fds, rx.fd);
         var deadline = app.drain_until;
-        if (app.swap) |s| session.sooner(&deadline, s.until) else if (app.cycle_at) |when| session.sooner(&deadline, when);
+        if (app.swap) |s| {
+            session.sooner(&deadline, s.until);
+        } else if (app.cycle_at) |when| {
+            session.sooner(&deadline, when);
+        }
+        if (app.beat_receiver) |*rx| {
+            if (try rx.nextDeadlineMs(app.beat_cycler, app.ready == true, app.swap != null, os.now())) |when| {
+                session.sooner(&deadline, when);
+            }
+        }
         for (app.outputs.items) |o| {
             if (!app.outputSelected(o.*) or !o.configured) continue;
             if (o.active) |r| try r.session.poll(&app.fds, &deadline, false, o.frame == null and r.free() != null);
@@ -710,11 +750,23 @@ pub fn run(opts: Options) !void {
         try os.nonblock(fd);
     }
     if (opts.control) try os.nonblock(0);
+    var beat_receiver = if (opts.beat_clock) |port| try beat_clock.Receiver.init(port) else null;
+    errdefer if (beat_receiver) |r| r.deinit();
     const display = try wl.Display.connect(null);
     defer display.disconnect();
     const registry = try display.getRegistry();
     defer registry.destroy();
-    var app: App = .{ .opts = opts, .display = display, .current = opts.hack, .fps = opts.fps, .scale = opts.scale, .status = .{ .fd = opts.status } };
+    var app: App = .{
+        .opts = opts,
+        .display = display,
+        .current = opts.hack,
+        .fps = opts.fps,
+        .scale = opts.scale,
+        .beat_receiver = beat_receiver,
+        .beat_cycler = beat_clock.Cycler.init(opts.cycle_bars orelse 1),
+        .status = .{ .fd = opts.status },
+    };
+    beat_receiver = null;
     defer app.deinit();
     registry.setListener(*App, App.globals, &app);
     if (display.roundtrip() != .SUCCESS or app.registry_error) return error.WaylandRegistry;
@@ -735,13 +787,18 @@ pub fn run(opts: Options) !void {
 
 test "initial cycle fallback switches to a distinct catalog hack only before READY" {
     const start = catalog.find("xmatrix").?;
-    try std.testing.expect(fallbackHack(start, null, null) == null);
-    try std.testing.expect(fallbackHack(start, 60, true) == null);
+    try std.testing.expect(fallbackHack(start, .{}, false, null) == null);
+    try std.testing.expect(fallbackHack(start, .{}, true, true) == null);
     for ([_]?bool{ null, false }) |ready| {
         for (0..16) |_| {
-            const next = fallbackHack(start, 60, ready).?;
+            const next = fallbackHack(start, .{}, true, ready).?;
             try std.testing.expect(catalog.find(next.id) == next);
             try std.testing.expect(next != start);
         }
+    }
+    const gl_only: catalog.Filter = .{ .category = .gl };
+    for (0..16) |_| {
+        const next = fallbackHack(start, gl_only, true, null).?;
+        try std.testing.expect(next.category == .gl and next.gl);
     }
 }

@@ -17,7 +17,7 @@ fn run() !void {
         std.log.warn("could not restore stdout status flags", .{});
     };
     try os.initSignals(opts.streamsFrames());
-    const supervises = opts.mode != .list and opts.mode != .help;
+    const supervises = opts.mode != .list and opts.mode != .list_json and opts.mode != .help;
     const supervisor = @import("supervisor.zig");
     if (supervises) try supervisor.init();
     defer if (supervises) supervisor.finish();
@@ -26,6 +26,11 @@ fn run() !void {
         .list => {
             var line: [8192]u8 = undefined;
             for (@import("catalog.zig").all) |h| try os.all(1, try std.fmt.bufPrint(&line, "{s}\t{s}\t{s}\n", .{ h.id, h.label, h.description }));
+        },
+        .list_json => {
+            const json = try @import("catalog.zig").formatJson(os.alloc, opts.filter.category);
+            defer os.alloc.free(json);
+            try os.all(1, json);
         },
         .wallpaper => try @import("live.zig").run(opts),
         .still, .preview, .render => try @import("headless.zig").run(opts),
@@ -41,6 +46,7 @@ pub fn main() void {
 }
 
 test {
+    _ = @import("beat_clock.zig");
     _ = @import("catalog.zig");
     _ = @import("cli.zig");
     _ = @import("control.zig");

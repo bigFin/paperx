@@ -162,17 +162,54 @@ def run(exe):
                        "jigsaw photopile ripples rotzoomer slidescreen slip spotlight twang zoom".split()) & set(ids)
         assert all(not unicodedata.category(ch).startswith("C") for row in rows for field in row for ch in field)
         id_set = set(ids)
+        json_all_raw = sp.check_output([exe, "--list-hacks-json"], env=clean, timeout=3).decode()
+        assert json_all_raw.endswith("\n")
+        json_all = json.loads(json_all_raw)
+        assert len(json_all) == len(rows) == 242, len(json_all)
+        for row, entry in zip(rows, json_all):
+            assert list(entry.keys()) == ["id", "label", "description", "category"], entry
+            assert [entry["id"], entry["label"], entry["description"]] == row
+            assert entry["category"] in {"2d", "gl"}
+        json_2d = json.loads(sp.check_output([exe, "--list-hacks-json", "--category", "2d"], env=clean, timeout=3).decode())
+        json_gl = json.loads(sp.check_output([exe, "--list-hacks-json", "--category", "gl"], env=clean, timeout=3).decode())
+        ids_2d = [e["id"] for e in json_2d]
+        ids_gl = [e["id"] for e in json_gl]
+        assert len(ids_2d) == 113 and len(ids_gl) == 129 and len(ids_2d) + len(ids_gl) == len(ids), (len(ids_2d), len(ids_gl))
+        assert all(e["category"] == "2d" for e in json_2d) and all(e["category"] == "gl" for e in json_gl)
+        assert set(ids_2d).isdisjoint(ids_gl) and set(ids_2d) | set(ids_gl) == id_set
+        assert "xmatrix" in ids_2d and "glmatrix" in ids_gl
+        assert json.loads(sp.check_output([exe, "--list-hacks-json", "--category", "all"], env=clean, timeout=3).decode()) == json_all
+
         for bad_args in (
             ["--list-hacks", "--fps", "8"],
+            ["--list-hacks", "--category", "gl"],
+            ["--list-hacks", "--list-hacks-json"],
+            ["--list-hacks-json", "--category", "3d"],
+            ["--list-hacks-json", "--exclude-hacks", "xmatrix"],
             ["--random-hack", "--hack", "xmatrix"],
+            ["--category", "gl"],
+            ["--exclude-hacks", "xmatrix"],
+            ["--random-hack", "--exclude-hacks", ""],
+            ["--random-hack", "--exclude-hacks", "xmatrix,"],
+            ["--random-hack", "--exclude-hacks", "xmatrix,unknown"],
+            ["--random-hack", "--category", "gl", "--exclude-hacks", ",".join(ids_gl)],
+            ["--random-hack", "--category", "gl", "--exclude-hacks", ",".join(h for h in ids_gl if h != "glmatrix"), "--cycle-seconds", "10"],
             ["--cycle-seconds", "4"],
             ["--cycle-seconds", "86401"],
             ["--cycle-seconds", "10", "--live-control", "--status-fd", "3"],
             ["--preview-live", "--cycle-seconds", "10"],
+            ["--beat-clock"],
+            ["--cycle-bars", "4"],
+            ["--beat-clock", "80", "--cycle-bars", "4"],
+            ["--beat-clock", "--cycle-bars", "0"],
+            ["--beat-clock", "--cycle-bars", "65"],
+            ["--beat-clock", "--cycle-bars", "4", "--cycle-seconds", "10"],
+            ["--beat-clock", "--cycle-bars", "4", "--live-control", "--status-fd", "3"],
+            ["--preview-live", "--beat-clock", "--cycle-bars", "4"],
         ):
             assert sp.run([exe, *bad_args], env=clean, capture_output=True).returncode != 0, bad_args
         cleanup("catalog")
-        print(f"catalog: {len(ids)} sorted records; excluded utilities; conflicting flags rejected")
+        print(f"catalog: {len(ids)} sorted records ({len(ids_2d)} 2d + {len(ids_gl)} gl JSON); excluded utilities; conflicting flags rejected")
 
         spec = importlib.util.spec_from_file_location("paperx_catalog", Path(__file__).resolve().parents[1] / "tools/catalog.py")
         builder = importlib.util.module_from_spec(spec)
@@ -192,7 +229,25 @@ def run(exe):
         (xml / "xml_link.xml").rename(xml / "hidden")
         (xml / "xml_link.xml").symlink_to("hidden")
         assert [row[0] for row in builder.catalog(catalog_fixture)] == ["native"]
-        print("catalog generator: rejected same-directory executable and XML symlinks")
+        for name, gl_attr in (("gl_yes", ' gl="yes"'), ("gl_no", ' gl="no"'), ("gl_bad", ' gl="maybe"')):
+            (xml / f"{name}.xml").write_text(f'<screensaver name="{name}" _label="test"{gl_attr}><_description>test</_description></screensaver>')
+            (elf / name).write_bytes(b"\x7fELF")
+            (elf / name).chmod(0o700)
+        assert [(row[0], row[3]) for row in builder.catalog(catalog_fixture)] == [
+            ("gl_no", False), ("gl_yes", True), ("native", False)
+        ]
+        print("catalog generator: rejected symlinks & invalid gl attribute; classified 2d vs gl")
+
+        # Verify --random-hack with --category gl and --exclude-hacks selects the sole remaining GL hack.
+        only_glmatrix = ",".join(h for h in ids_gl if h != "glmatrix")
+        gl_png = root / "only-glmatrix.png"
+        gl_res = sp.run([exe, "--export-still-png", str(gl_png), "--random-hack", "--category", "gl",
+                         "--exclude-hacks", only_glmatrix, "--frames", "5"], env=clean, capture_output=True, timeout=14)
+        assert gl_res.returncode == 0, gl_res.stderr.decode()
+        with Image.open(gl_png) as im:
+            assert im.size == (640, 360) and im.convert("RGB").getbbox()
+        cleanup("category gl exclude")
+        print("category + exclude-hacks: --random-hack --category gl --exclude-hacks <128 GL hacks> rendered glmatrix cleanly")
 
         with process(exe, "--preview-live", "--hack", "xmatrix", env=clean, stdout=sp.DEVNULL) as p:
             def session():
@@ -859,6 +914,177 @@ def run(exe):
             cleanup("auto-cycle candidate failure and SIGTERM during warmup")
             print(f"Sway auto-cycle recovery: killed candidate Xvfb, active xmatrix survived ({len(active_digests)} live frames), "
                   f"retry candidate started after {retry_delay:.2f}s, SIGTERM during warmup exited 0 cleanly")
+
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe_sock:
+                probe_sock.bind(("127.0.0.1", 0))
+                beat_port = probe_sock.getsockname()[1]
+            assert beat_port >= 1024, beat_port
+            beat_allowed = {"xmatrix", "phosphor"}
+            beat_exclude = ",".join(h for h in ids_2d if h not in beat_allowed)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as beat_tx, \
+                 wallpaper("--hack", "bsod", "--category", "2d", "--exclude-hacks", beat_exclude,
+                           "--beat-clock", str(beat_port), "--cycle-bars", "1", "--output", "HEADLESS-1") as (p, status):
+                assert status.read() == "READY"
+                initial_children = descendants(p)
+                seen_pids.update(initial_children)
+                assert sum(entry.name == "bsod" for entry in initial_children.values()) == 1
+                assert screenshot("HEADLESS-1")[0]
+
+                def send_beat(beat_pos, playing=1, seq=0):
+                    msg = f"PAPERBEAT/1 120 {beat_pos:.3f} 4 {playing} {seq} verify".encode()
+                    beat_tx.sendto(msg, ("127.0.0.1", beat_port))
+
+                # Stopped transport and mid-bar 0 ticks must NOT trigger a swap.
+                send_beat(0.0, playing=0, seq=1)
+                time.sleep(.05)
+                send_beat(0.0, playing=1, seq=2)
+                time.sleep(.15)
+                send_beat(2.0, playing=1, seq=3)
+                time.sleep(.15)
+                assert descendants(p).keys() == initial_children.keys(), "swapped prematurely before bar 1 boundary"
+                assert screenshot("HEADLESS-1")[0]
+
+                # Cross bar 1 (beat 4.0) -> must warm-swap cleanly to xmatrix or phosphor with zero blank frames.
+                send_beat(4.0, playing=1, seq=4)
+                beat_samples_1 = 0
+                beat_deadline = time.monotonic() + 12
+                swap1_children = None
+                swap1_hack = None
+                while time.monotonic() < beat_deadline:
+                    assert screenshot("HEADLESS-1")[0], "blank frame during PAPERBEAT/1 bar-1 warm-swap"
+                    beat_samples_1 += 1
+                    snap = descendants(p)
+                    seen_pids.update(snap)
+                    if initial_children.keys().isdisjoint(snap):
+                        hacks = [entry.name for entry in snap.values()
+                                 if entry.parent == p.pid and entry.name != "Xvfb"]
+                        if len(hacks) == 1 and hacks[0] in beat_allowed:
+                            swap1_children = snap
+                            swap1_hack = hacks[0]
+                            break
+                    time.sleep(.03)
+                assert swap1_hack is not None, "PAPERBEAT/1 bar 1 did not trigger warm-swap to allowed 2d hack"
+
+                # Cross bar 2 (beat 8.0) -> must warm-swap cleanly to the OTHER distinct allowed 2d hack.
+                send_beat(5.0, playing=1, seq=5)
+                time.sleep(.05)
+                send_beat(8.0, playing=1, seq=6)
+                beat_samples_2 = 0
+                beat_deadline2 = time.monotonic() + 12
+                swap2_hack = None
+                while time.monotonic() < beat_deadline2:
+                    assert screenshot("HEADLESS-1")[0], "blank frame during PAPERBEAT/1 bar-2 warm-swap"
+                    beat_samples_2 += 1
+                    snap = descendants(p)
+                    seen_pids.update(snap)
+                    if swap1_children.keys().isdisjoint(snap):
+                        hacks = [entry.name for entry in snap.values()
+                                 if entry.parent == p.pid and entry.name != "Xvfb"]
+                        if len(hacks) == 1 and hacks[0] in (beat_allowed - {swap1_hack}):
+                            swap2_hack = hacks[0]
+                            break
+                    time.sleep(.03)
+                assert swap2_hack is not None, "PAPERBEAT/1 bar 2 did not warm-swap to distinct allowed 2d hack"
+                assert p.poll() is None and screenshot("HEADLESS-1")[0]
+                p.terminate()
+                assert p.wait(5) == 0
+            cleanup("PAPERBEAT/1 bar-synced auto-cycle")
+            print(f"Sway PAPERBEAT/1 --beat-clock {beat_port} --cycle-bars 1 --category 2d: "
+                  f"bsod -> {swap1_hack} ({beat_samples_1} nonblank samples) -> {swap2_hack} ({beat_samples_2} nonblank samples), same PID")
+
+            def set_clock_output(enabled):
+                action = "enable" if enabled else "disable"
+                reply = json.loads(sp.check_output([tools["swaymsg"], "output", "HEADLESS-1", action],
+                                                   env=display_env, timeout=3))
+                assert reply and all(item["success"] for item in reply), reply
+
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as beat_tx, \
+                 wallpaper("--hack", "bsod", "--category", "2d", "--exclude-hacks", beat_exclude,
+                           "--beat-clock", str(beat_port), "--cycle-bars", "2", "--output", "HEADLESS-1") as (p, status):
+                def reconnect_tick(beat):
+                    beat_tx.sendto(f"PAPERBEAT/1 20 {beat} 4 1 0".encode(), ("127.0.0.1", beat_port))
+
+                def slow_tick(beat):
+                    # Let the app handle one position at a time. At 20 BPM
+                    # extrapolation won't produce the next bar within these checks.
+                    reconnect_tick(beat)
+                    time.sleep(.08)
+
+                def ready_bsod():
+                    assert status.read() == "READY"
+                    snap = descendants(p)
+                    seen_pids.update(snap)
+                    assert [entry.name for entry in snap.values() if entry.parent == p.pid and entry.name != "Xvfb"] == ["bsod"]
+                    assert screenshot("HEADLESS-1")[0]
+                    return snap
+
+                def freeze_candidate(active):
+                    def freeze():
+                        snap = descendants(p)
+                        seen_pids.update(snap)
+                        assert active.keys() <= snap.keys(), "replacement promoted before its warmup could be interrupted"
+                        for pid, entry in snap.items():
+                            if pid not in active and entry.name == "Xvfb":
+                                os.kill(pid, signal.SIGSTOP)
+                                return pid
+
+                    candidate = eventually(freeze, timeout=3)
+                    eventually(lambda: (entry := task(candidate)) and entry.state == "T", timeout=1)
+                    assert active.keys() <= descendants(p).keys()
+                    return candidate
+
+                def trigger_candidate(active, first):
+                    slow_tick(first)
+                    slow_tick(first + 4)
+                    assert descendants(p).keys() == active.keys(), "cycle fired before two fresh bars"
+                    # Do not sleep after the trigger; catch Xvfb before it can promote.
+                    reconnect_tick(first + 8)
+                    return freeze_candidate(active)
+
+                active = ready_bsod()
+                removed_candidate = trigger_candidate(active, 0)
+                try:
+                    set_clock_output(False)
+                    assert status.read() == "WAITING_FOR_OUTPUT"
+                    eventually(lambda: not descendants(p), timeout=3)
+                    assert task(removed_candidate) is None
+                    for beat in (40, 44, 48):
+                        slow_tick(beat)
+                        assert not descendants(p), "transport while disconnected started a renderer"
+                    assert status.read(0) is None
+                finally:
+                    set_clock_output(True)
+                active = ready_bsod()
+                shutdown_candidate = trigger_candidate(active, 48)
+
+                # A separate sender continues even as paperx is shutting down.
+                flood_script = """
+import socket, sys, time
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx:
+    dest = ('127.0.0.1', int(sys.argv[1]))
+    while True:
+        for _ in range(4096):
+            tx.sendto(b'PAPERBEAT/1 20 56 4 0 0 flood', dest)
+        print(time.monotonic_ns(), flush=True)
+"""
+                with process(sys.executable, "-c", flood_script, str(beat_port), stdout=sp.PIPE) as flood:
+                    progress = Status(flood.stdout.fileno())
+                    assert progress.read(timeout=2) is not None, "UDP flood didn't start"
+                    assert (entry := task(shutdown_candidate)) and entry.state == "T"
+                    assert active.keys() <= descendants(p).keys()
+                    shutdown = time.monotonic_ns()
+                    p.terminate()
+                    assert p.wait(3) == 0
+                    exited = time.monotonic_ns()
+                    while True:
+                        marker = progress.read(timeout=2)
+                        assert marker is not None, "UDP sender stopped making progress during shutdown"
+                        if int(marker) > exited:
+                            break
+            cleanup("PAPERBEAT/1 output reconnect and flooded warmup shutdown")
+            print("Sway PAPERBEAT/1 output disable/re-enable: interrupted candidate reaped, same PID restored bsod, "
+                  f"two fresh bars started next candidate; SIGTERM during warmup and continuous UDP exited 0 in "
+                  f"{(exited - shutdown) / 1e9:.3f}s with no leaks")
 
             scales = {"HEADLESS-1": 1.25, "HEADLESS-2": 1.5}
             for output, factor in scales.items():

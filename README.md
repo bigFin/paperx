@@ -8,8 +8,10 @@ available since 5.9).
 ```sh
 nix build . -L
 ./result/bin/paperx --list-hacks
+./result/bin/paperx --list-hacks-json --category gl
 ./result/bin/paperx --hack xmatrix --output DP-1
-./result/bin/paperx --random-hack --cycle-seconds 60
+./result/bin/paperx --random-hack --category 2d --exclude-hacks bsod --cycle-seconds 60
+./result/bin/paperx --random-hack --beat-clock --cycle-bars 4
 ./result/bin/paperx --screensaver --dismiss-on-input --hack flurry
 ./result/bin/paperx --export-still-png still.png --hack bsod
 ./result/bin/paperx --preview-live --hack glmatrix --frames 6 > preview.rgba
@@ -18,10 +20,27 @@ nix build . -L
 ```
 
 `glmatrix` is the default hack, or pass `--random-hack` to pick a random entry
-from the immutable catalog (mutually exclusive with `--hack`). In wallpaper or
-screensaver mode, `--cycle-seconds N` (`5` to `86400`, mutually exclusive with
-`--live-control`) automatically warm-swaps to a new distinct random hack every
-`N` seconds without blank frames. Wallpaper renders at up to 30 fps and 75% of
+from the immutable catalog (mutually exclusive with `--hack`). Use
+`--category all|2d|gl` (default `all`, derived from upstream XScreenSaver XML
+`<screensaver gl="yes">`) to filter `--random-hack`, auto-cycling, and
+`--list-hacks-json`, and `--exclude-hacks ID[,ID...]` to exclude validated
+catalog IDs from `--random-hack` and auto-cycling (at least one eligible hack
+must remain for `--random-hack`, and at least two for auto-cycling).
+
+In wallpaper or screensaver mode, auto-cycling automatically warm-swaps to a
+new distinct random hack without blank frames, and is mutually exclusive with
+`--live-control`:
+
+- `--cycle-seconds N` (`5` to `86400`) rotates on a wall-clock interval.
+- `--beat-clock [PORT] --cycle-bars N` (mutually exclusive with
+  `--cycle-seconds`) listens on IPv4 loopback UDP `127.0.0.1:<port>` (default
+  `41920`, unprivileged ports `1024..65535`) for `PAPERBEAT/1` text or JSON
+  transport packets from Artery / Ableton Live and warm-swaps every `N` bars
+  (`1` to `64`) on bar boundaries. Receiver locks use kernel `SO_TIMESTAMPNS`
+  timestamps and `CLOCK_BOOTTIME` suspend-aware 2-second expiry, so stale
+  packets or system resume never trigger phantom swaps.
+
+Wallpaper renders at up to 30 fps and 75% of
 the output's pixel size by default. It uses the preferred fractional scale
 when available, otherwise the output's integer scale, and waits for compositor
 frame callbacks before requesting another frame. With no `--output`, each
@@ -30,7 +49,9 @@ overlay, **not** a lock screen or an X11 security sandbox. The dismissal option
 ends the process when its overlay receives keyboard, pointer, or touch input.
 
 `--list-hacks` writes sorted `id<TAB>label<TAB>description` records without
-starting Xvfb or connecting to Wayland. The immutable catalog accepts only native
+starting Xvfb or connecting to Wayland, and `--list-hacks-json [--category all|2d|gl]`
+writes a JSON array of `{"id","label","description","category"}` objects
+(`"2d"` or `"gl"`) without starting Xvfb or Wayland. The immutable catalog accepts only native
 executables with matching metadata in the pinned upstream package. It excludes
 utility and known network/camera programs, and effects that ask
 `xscreensaver-getimage` for a desktop or configured image source the private

@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
 const std = @import("std");
+const beat_clock = @import("beat_clock.zig");
 const catalog = @import("catalog.zig");
 const shm = @import("shm.zig");
 
 pub const usage =
     \\paperx --list-hacks
-    \\paperx [--hack ID | --random-hack] [--cycle-seconds 5..86400] [--fps 1..60]
-    \\       [--render-scale 0.25..1.0] [--output NAME] [--screensaver [--dismiss-on-input]]
-    \\       [--status-fd FD [--live-control]]
-    \\paperx --export-still-png PATH [--hack ID | --random-hack] [--width PX] [--height PX] [--frames N]
-    \\paperx --preview-live [--hack ID | --random-hack] [--width PX] [--height PX] [--fps 1..60] [--frames N]
-    \\paperx --render-frames WxH [--hack ID | --random-hack] [--fps 1..60] [--raw-rgba]
+    \\paperx --list-hacks-json [--category all|2d|gl]
+    \\paperx [--hack ID | --random-hack] [--category all|2d|gl] [--exclude-hacks ID[,ID...]]
+    \\       [--cycle-seconds 5..86400 | --beat-clock [PORT] --cycle-bars 1..64]
+    \\       [--fps 1..60] [--render-scale 0.25..1.0] [--output NAME]
+    \\       [--screensaver [--dismiss-on-input]] [--status-fd FD [--live-control]]
+    \\paperx --export-still-png PATH [--hack ID | --random-hack] [--category all|2d|gl]
+    \\       [--exclude-hacks ID[,ID...]] [--width PX] [--height PX] [--frames N]
+    \\paperx --preview-live [--hack ID | --random-hack] [--category all|2d|gl]
+    \\       [--exclude-hacks ID[,ID...]] [--width PX] [--height PX] [--fps 1..60] [--frames N]
+    \\paperx --render-frames WxH [--hack ID | --random-hack] [--category all|2d|gl]
+    \\       [--exclude-hacks ID[,ID...]] [--fps 1..60] [--raw-rgba]
     \\       (--duration SECONDS | --frames N)
     \\
 ;
@@ -18,9 +24,14 @@ pub const usage =
 const Flag = enum {
     help,
     @"list-hacks",
+    @"list-hacks-json",
     hack,
     @"random-hack",
+    category,
+    @"exclude-hacks",
     @"cycle-seconds",
+    @"beat-clock",
+    @"cycle-bars",
     fps,
     @"render-scale",
     output,
@@ -94,10 +105,13 @@ fn durationFrames(value: []const u8, fps: u8) !u32 {
 }
 
 pub const Options = struct {
-    mode: enum { help, list, wallpaper, still, preview, render } = .wallpaper,
+    mode: enum { help, list, list_json, wallpaper, still, preview, render } = .wallpaper,
     hack: *const catalog.Hack = catalog.find("glmatrix").?,
     random_hack: bool = false,
+    filter: catalog.Filter = .{},
     cycle_seconds: ?u32 = null,
+    beat_clock: ?u16 = null,
+    cycle_bars: ?u8 = null,
     fps: u8 = 30,
     scale: f64 = 0.75,
     output: ?[:0]const u8 = null,
@@ -114,6 +128,10 @@ pub const Options = struct {
         return o.mode == .preview or o.mode == .render;
     }
 
+    pub fn cycling(o: Options) bool {
+        return o.cycle_seconds != null or o.cycle_bars != null;
+    }
+
     pub fn parse(args: []const [:0]const u8) !Options {
         var o: Options = .{};
         var seen: std.EnumSet(Flag) = .initEmpty();
@@ -124,25 +142,44 @@ pub const Options = struct {
         while (i < args.len) : (i += 1) {
             const arg = args[i];
             if (!std.mem.startsWith(u8, arg, "--")) return error.UnknownOption;
+            if (std.mem.startsWith(u8, arg, "--beat-clock=")) {
+                if (seen.contains(.@"beat-clock")) return error.DuplicateOption;
+                seen.insert(.@"beat-clock");
+                o.beat_clock = try beat_clock.parsePort(arg["--beat-clock=".len..]);
+                continue;
+            }
             const flag = std.meta.stringToEnum(Flag, arg[2..]) orelse return error.UnknownOption;
             if (seen.contains(flag)) return error.DuplicateOption;
             seen.insert(flag);
             switch (flag) {
                 .help => o.mode = .help,
                 .@"list-hacks" => o.mode = .list,
+                .@"list-hacks-json" => o.mode = .list_json,
                 .@"random-hack" => o.random_hack = true,
                 .@"preview-live" => o.mode = .preview,
                 .@"raw-rgba" => o.raw_rgba = true,
                 .screensaver => o.screensaver = true,
                 .@"dismiss-on-input" => o.dismiss = true,
                 .@"live-control" => o.control = true,
+                .@"beat-clock" => {
+                    if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "--")) {
+                        i += 1;
+                        o.beat_clock = try beat_clock.parsePort(args[i]);
+                    } else {
+                        o.beat_clock = beat_clock.default_port;
+                    }
+                },
                 else => {
                     i += 1;
-                    if (i >= args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "--")) return error.MissingValue;
+                    if (i >= args.len or std.mem.startsWith(u8, args[i], "--")) return error.MissingValue;
                     const val = args[i];
+                    if (val.len == 0 and flag != .@"exclude-hacks") return error.MissingValue;
                     switch (flag) {
                         .hack => o.hack = catalog.find(val) orelse return error.UnknownHack,
+                        .category => o.filter.category = try catalog.parseCategory(val),
+                        .@"exclude-hacks" => o.filter.excluded = try catalog.parseExcluded(val),
                         .@"cycle-seconds" => o.cycle_seconds = try number(u32, val, 5, 86_400),
+                        .@"cycle-bars" => o.cycle_bars = try number(u8, val, beat_clock.min_cycle_bars, beat_clock.max_cycle_bars),
                         .fps => o.fps = try parseFps(val),
                         .@"render-scale" => o.scale = try parseScale(val),
                         .output => o.output = val,
@@ -167,16 +204,22 @@ pub const Options = struct {
         var allowed: std.EnumSet(Flag) = .initEmpty();
         const flags: []const Flag = switch (o.mode) {
             .list => &.{.@"list-hacks"},
+            .list_json => &.{ .@"list-hacks-json", .category },
             .help => &.{.help},
-            .wallpaper => &.{ .hack, .@"random-hack", .@"cycle-seconds", .fps, .@"render-scale", .output, .screensaver, .@"dismiss-on-input", .@"status-fd", .@"live-control" },
-            .preview => &.{ .@"preview-live", .hack, .@"random-hack", .fps, .width, .height, .frames },
-            .still => &.{ .@"export-still-png", .hack, .@"random-hack", .width, .height, .frames },
-            .render => &.{ .@"render-frames", .hack, .@"random-hack", .fps, .frames, .duration, .@"raw-rgba" },
+            .wallpaper => &.{ .hack, .@"random-hack", .category, .@"exclude-hacks", .@"cycle-seconds", .@"beat-clock", .@"cycle-bars", .fps, .@"render-scale", .output, .screensaver, .@"dismiss-on-input", .@"status-fd", .@"live-control" },
+            .preview => &.{ .@"preview-live", .hack, .@"random-hack", .category, .@"exclude-hacks", .fps, .width, .height, .frames },
+            .still => &.{ .@"export-still-png", .hack, .@"random-hack", .category, .@"exclude-hacks", .width, .height, .frames },
+            .render => &.{ .@"render-frames", .hack, .@"random-hack", .category, .@"exclude-hacks", .fps, .frames, .duration, .@"raw-rgba" },
         };
         for (flags) |flag| allowed.insert(flag);
         if (!allowed.supersetOf(seen)) return error.ConflictingOptions;
         if (seen.contains(.hack) and o.random_hack) return error.ConflictingOptions;
-        if (o.control and o.cycle_seconds != null) return error.ConflictingOptions;
+        if (o.cycle_seconds != null and (o.beat_clock != null or o.cycle_bars != null)) return error.ConflictingOptions;
+        if (o.control and (o.cycling() or o.beat_clock != null)) return error.ConflictingOptions;
+        if (o.beat_clock != null and o.cycle_bars == null) return error.BeatClockRequiresCycleBars;
+        if (o.cycle_bars != null and o.beat_clock == null) return error.CycleBarsRequiresBeatClock;
+        if (seen.contains(.category) and o.mode != .list_json and !o.random_hack and !o.cycling()) return error.ConflictingOptions;
+        if (seen.contains(.@"exclude-hacks") and !o.random_hack and !o.cycling()) return error.ConflictingOptions;
         if (o.dismiss and !o.screensaver) return error.DismissRequiresScreensaver;
         if (o.control and o.status == null) return error.LiveControlRequiresStatusFd;
         if (o.mode == .preview) {
@@ -191,7 +234,10 @@ pub const Options = struct {
                 o.frames = try durationFrames(value, o.fps);
             } else if (o.frames == null) return error.RenderLengthRequired;
         }
-        if (o.random_hack) o.hack = catalog.random(null);
+        if (o.cycling() and o.filter.count() < 2) return error.TooManyExcludedHacks;
+        if (o.random_hack or (!seen.contains(.hack) and !o.filter.allows(o.hack))) {
+            o.hack = o.filter.random(null) orelse return error.TooManyExcludedHacks;
+        }
         return o;
     }
 };
@@ -334,4 +380,145 @@ test "random-hack and cycle-seconds parse valid bounds and reject conflicts" {
         try std.testing.expectError(error.InvalidNumber, Options.parse(&.{ "--cycle-seconds", bad }));
     try std.testing.expectError(error.DuplicateOption, Options.parse(&.{ "--random-hack", "--random-hack" }));
     try std.testing.expectError(error.DuplicateOption, Options.parse(&.{ "--cycle-seconds", "10", "--cycle-seconds", "20" }));
+}
+
+test "list-hacks-json, category, and exclude-hacks parse valid combinations and reject bad inputs" {
+    const list_all = try Options.parse(&.{"--list-hacks-json"});
+    try std.testing.expect(list_all.mode == .list_json and list_all.filter.category == .all);
+    const list_2d = try Options.parse(&.{ "--list-hacks-json", "--category", "2d" });
+    try std.testing.expect(list_2d.mode == .list_json and list_2d.filter.category == .@"2d");
+    const list_gl = try Options.parse(&.{ "--category", "gl", "--list-hacks-json" });
+    try std.testing.expect(list_gl.mode == .list_json and list_gl.filter.category == .gl);
+
+    const rand_2d = try Options.parse(&.{ "--random-hack", "--category", "2d", "--exclude-hacks", "xmatrix,bsod" });
+    try std.testing.expect(rand_2d.mode == .wallpaper and rand_2d.hack.category == .@"2d");
+    try std.testing.expect(!std.mem.eql(u8, rand_2d.hack.id, "xmatrix") and !std.mem.eql(u8, rand_2d.hack.id, "bsod"));
+
+    // Default glmatrix is replaced with an allowed hack when category or exclusions exclude it.
+    const cycle_2d = try Options.parse(&.{ "--category", "2d", "--cycle-seconds", "10" });
+    try std.testing.expect(cycle_2d.hack.category == .@"2d");
+    const cycle_no_glmatrix = try Options.parse(&.{ "--exclude-hacks", "glmatrix", "--cycle-seconds", "10" });
+    try std.testing.expect(!std.mem.eql(u8, cycle_no_glmatrix.hack.id, "glmatrix"));
+    // Explicit --hack stays on the requested starting hack and cycles through the category.
+    const explicit_start = try Options.parse(&.{ "--hack", "xmatrix", "--category", "gl", "--cycle-seconds", "10" });
+    try std.testing.expectEqualStrings("xmatrix", explicit_start.hack.id);
+    try std.testing.expectEqual(catalog.Category.gl, explicit_start.filter.category);
+
+    // Headless modes accept --category and --exclude-hacks with --random-hack.
+    const preview_gl = try Options.parse(&.{ "--preview-live", "--random-hack", "--category", "gl", "--exclude-hacks", "flurry" });
+    try std.testing.expect(preview_gl.mode == .preview and preview_gl.hack.category == .gl);
+    const still_2d = try Options.parse(&.{ "--export-still-png", "s.png", "--random-hack", "--category", "2d" });
+    try std.testing.expect(still_2d.mode == .still and still_2d.hack.category == .@"2d");
+    const render_gl = try Options.parse(&.{ "--render-frames", "64x64", "--frames", "1", "--random-hack", "--category", "gl" });
+    try std.testing.expect(render_gl.mode == .render and render_gl.hack.category == .gl);
+
+    // Build CSV excluding all GL hacks except glmatrix (1 left) and except glmatrix+flurry (2 left).
+    const alloc = std.testing.allocator;
+    var gl_all_csv: std.ArrayList(u8) = .empty;
+    defer gl_all_csv.deinit(alloc);
+    var gl_leave1_csv: std.ArrayList(u8) = .empty;
+    defer gl_leave1_csv.deinit(alloc);
+    var gl_leave2_csv: std.ArrayList(u8) = .empty;
+    defer gl_leave2_csv.deinit(alloc);
+    for (catalog.all) |h| {
+        if (h.category != .gl) continue;
+        if (gl_all_csv.items.len > 0) try gl_all_csv.append(alloc, ',');
+        try gl_all_csv.appendSlice(alloc, h.id);
+        if (!std.mem.eql(u8, h.id, "glmatrix")) {
+            if (gl_leave1_csv.items.len > 0) try gl_leave1_csv.append(alloc, ',');
+            try gl_leave1_csv.appendSlice(alloc, h.id);
+            if (!std.mem.eql(u8, h.id, "flurry")) {
+                if (gl_leave2_csv.items.len > 0) try gl_leave2_csv.append(alloc, ',');
+                try gl_leave2_csv.appendSlice(alloc, h.id);
+            }
+        }
+    }
+    const gl_all_z = try alloc.dupeZ(u8, gl_all_csv.items);
+    defer alloc.free(gl_all_z);
+    const gl_leave1_z = try alloc.dupeZ(u8, gl_leave1_csv.items);
+    defer alloc.free(gl_leave1_z);
+    const gl_leave2_z = try alloc.dupeZ(u8, gl_leave2_csv.items);
+    defer alloc.free(gl_leave2_z);
+
+    // 0 eligible GL hacks fails for --random-hack.
+    try std.testing.expectError(error.TooManyExcludedHacks, Options.parse(&.{ "--random-hack", "--category", "gl", "--exclude-hacks", gl_all_z }));
+    // 1 eligible GL hack succeeds for --random-hack, picking glmatrix deterministically.
+    const det = try Options.parse(&.{ "--random-hack", "--category", "gl", "--exclude-hacks", gl_leave1_z });
+    try std.testing.expectEqualStrings("glmatrix", det.hack.id);
+    // 1 eligible GL hack fails for auto-cycling (needs >= 2 distinct hacks).
+    try std.testing.expectError(error.TooManyExcludedHacks, Options.parse(&.{ "--random-hack", "--category", "gl", "--exclude-hacks", gl_leave1_z, "--cycle-seconds", "10" }));
+    try std.testing.expectError(error.TooManyExcludedHacks, Options.parse(&.{ "--random-hack", "--category", "gl", "--exclude-hacks", gl_leave1_z, "--beat-clock", "--cycle-bars", "4" }));
+    // 2 eligible GL hacks succeeds for both cycle modes.
+    _ = try Options.parse(&.{ "--random-hack", "--category", "gl", "--exclude-hacks", gl_leave2_z, "--cycle-seconds", "10" });
+    _ = try Options.parse(&.{ "--random-hack", "--category", "gl", "--exclude-hacks", gl_leave2_z, "--beat-clock", "--cycle-bars", "4" });
+
+    // Reject conflicts and invalid values.
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--list-hacks", "--list-hacks-json" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--list-hacks", "--category", "gl" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--list-hacks-json", "--exclude-hacks", "xmatrix" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--list-hacks-json", "--fps", "30" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--category", "gl" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--hack", "xmatrix", "--category", "2d" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--exclude-hacks", "xmatrix" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--render-frames", "64x64", "--frames", "1", "--category", "gl" }));
+    try std.testing.expectError(error.InvalidCategory, Options.parse(&.{ "--list-hacks-json", "--category", "3d" }));
+    try std.testing.expectError(error.EmptyExcludeList, Options.parse(&.{ "--random-hack", "--exclude-hacks", "" }));
+    try std.testing.expectError(error.EmptyExcludeHack, Options.parse(&.{ "--random-hack", "--exclude-hacks", "xmatrix," }));
+    try std.testing.expectError(error.UnknownHack, Options.parse(&.{ "--random-hack", "--exclude-hacks", "xmatrix,nope" }));
+    try std.testing.expectError(error.MissingValue, Options.parse(&.{ "--random-hack", "--exclude-hacks" }));
+}
+
+test "beat-clock and cycle-bars parse ports, bounds, pairings, and conflicts" {
+    const def = try Options.parse(&.{ "--beat-clock", "--cycle-bars", "4" });
+    try std.testing.expectEqual(@as(?u16, beat_clock.default_port), def.beat_clock);
+    try std.testing.expectEqual(@as(?u8, 4), def.cycle_bars);
+
+    const trailing = try Options.parse(&.{ "--cycle-bars", "1", "--beat-clock" });
+    try std.testing.expectEqual(@as(?u16, beat_clock.default_port), trailing.beat_clock);
+    try std.testing.expectEqual(@as(?u8, 1), trailing.cycle_bars);
+
+    const explicit = try Options.parse(&.{ "--beat-clock", "41925", "--cycle-bars", "64", "--random-hack", "--category", "gl", "--status-fd", "3" });
+    try std.testing.expectEqual(@as(?u16, 41925), explicit.beat_clock);
+    try std.testing.expectEqual(@as(?u8, 64), explicit.cycle_bars);
+    try std.testing.expectEqual(@as(?i32, 3), explicit.status);
+
+    const eq_port = try Options.parse(&.{ "--beat-clock=1024", "--cycle-bars", "8", "--screensaver", "--dismiss-on-input" });
+    try std.testing.expectEqual(@as(?u16, 1024), eq_port.beat_clock);
+    try std.testing.expectEqual(@as(?u8, 8), eq_port.cycle_bars);
+
+    const max_port = try Options.parse(&.{ "--beat-clock", "65535", "--cycle-bars", "2" });
+    try std.testing.expectEqual(@as(?u16, 65535), max_port.beat_clock);
+
+    // Missing pair errors.
+    try std.testing.expectError(error.BeatClockRequiresCycleBars, Options.parse(&.{"--beat-clock"}));
+    try std.testing.expectError(error.BeatClockRequiresCycleBars, Options.parse(&.{ "--beat-clock", "41925" }));
+    try std.testing.expectError(error.CycleBarsRequiresBeatClock, Options.parse(&.{ "--cycle-bars", "4" }));
+
+    // Port validation.
+    for ([_][:0]const u8{ "", "0", "80", "1023", "65536", "abc" }) |bad| {
+        try std.testing.expectError(error.InvalidBeatClockPort, Options.parse(&.{ "--beat-clock", bad, "--cycle-bars", "4" }));
+    }
+    try std.testing.expectError(error.InvalidBeatClockPort, Options.parse(&.{ "--beat-clock=", "--cycle-bars", "4" }));
+    try std.testing.expectError(error.InvalidBeatClockPort, Options.parse(&.{ "--beat-clock=1023", "--cycle-bars", "4" }));
+    try std.testing.expectError(error.InvalidBeatClockPort, Options.parse(&.{ "--beat-clock=65536", "--cycle-bars", "4" }));
+
+    // Cycle-bars bounds.
+    for ([_][:0]const u8{ "0", "65", "256" }) |bad| {
+        try std.testing.expectError(error.OutOfRange, Options.parse(&.{ "--beat-clock", "--cycle-bars", bad }));
+    }
+    for ([_][:0]const u8{ "-1", "4.5", "abc" }) |bad| {
+        try std.testing.expectError(error.InvalidNumber, Options.parse(&.{ "--beat-clock", "--cycle-bars", bad }));
+    }
+
+    // Mutual exclusivity and mode conflicts.
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--beat-clock", "--cycle-bars", "4", "--cycle-seconds", "10" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--cycle-seconds", "10", "--beat-clock", "--cycle-bars", "4" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--beat-clock", "--cycle-bars", "4", "--status-fd", "3", "--live-control" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--live-control", "--status-fd", "3", "--beat-clock", "--cycle-bars", "4" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--preview-live", "--beat-clock", "--cycle-bars", "4" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--export-still-png", "a.png", "--beat-clock", "--cycle-bars", "4" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--render-frames", "64x64", "--frames", "1", "--beat-clock", "--cycle-bars", "4" }));
+    try std.testing.expectError(error.ConflictingOptions, Options.parse(&.{ "--list-hacks-json", "--beat-clock", "--cycle-bars", "4" }));
+    try std.testing.expectError(error.DuplicateOption, Options.parse(&.{ "--beat-clock", "--beat-clock=41920", "--cycle-bars", "4" }));
+    try std.testing.expectError(error.DuplicateOption, Options.parse(&.{ "--beat-clock", "--cycle-bars", "4", "--cycle-bars", "8" }));
 }
